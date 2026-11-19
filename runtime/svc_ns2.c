@@ -264,6 +264,7 @@ static Vi2Client* vi2_find(Vi2* v, u64 t){ if(!t) return NULL; for(int i=0;i<16;
 static void vi2_note(Vi2* v, u32 n){ v->notes[(n/32)&31]|=1u<<(n%32); if(v->ev) kevent_signal(v->ev); }
 
 static int vi2_present(Vi2* v, Vi2Client* s, IpcCtx* c){
+  { static u64 n=0; extern void swr_watch_tick(u64); swr_watch_tick(++n); }   /* (starfox, debug) SWR_WATCH_WRITE */
   u32 slot=W(c,4)&0xFF; if(!s->has_display || slot>=15) return K_INVSTATE;
   NsImage* im=image_find(W(c,5)); if(!im || !im->window_pool) return K_NOTFOUND;
   u32 fence=~W(c,22), fval=W(c,24);

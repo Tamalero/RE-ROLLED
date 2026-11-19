@@ -50,6 +50,7 @@
 
 std::atomic<unsigned long long> swr_draws;   // SwitchRecomp: draw count for the log
 extern int swr_trace_on;   // (starfox) SWR_EVK_TRACE, defined in glue/edenvk_glue.cpp
+extern "C" void swr_watch_arm(unsigned long long, unsigned long long);   // (starfox) runtime plat.c, SWR_WATCH_HOT
 extern std::vector<std::array<u64, 4>> swr_last_gfx_images;
 static void SwrTraceTargets(char* b, size_t n, const Tegra::Engines::Maxwell3D& m) {
     const auto& r = m.regs;
@@ -542,6 +543,11 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
         }
         if (hot_n) {   // the hot draw's inputs: the first vertices of stream 0 (raw words) and the first indices
             const auto& vs = r.vertex_streams[0];
+            {   // SWR_WATCH_HOT=1: trap the next CPU writes around this vertex buffer (runtime plat.c, finds the code that builds it)
+                static const bool wh = std::getenv("SWR_WATCH_HOT") != nullptr;
+                if (wh && vs.IsEnabled() && vs.stride.Value() == 40)
+                    if (const auto c = gpu_memory->GpuToCpuAddress(vs.Address())) swr_watch_arm((static_cast<u64>(*c) & ~u64{0xFFFFF}), 0x100000);
+            }
             const u32 stride = vs.stride.Value();
             std::fprintf(stderr, "T hot draw %llu: %d hot points, vs0=%llx stride %u", (unsigned long long)swr_draws.load(), hot_n, (unsigned long long)vs.Address(), stride);
             if (vs.IsEnabled() && stride && stride <= 64) {

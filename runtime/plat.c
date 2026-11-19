@@ -557,7 +557,73 @@ void* plat_guard_get(void){ return plat_guard_rec; }
 
 volatile int g_driver_recovered;   /* times we jumped out of a driver crash */
 
+/* (starfox, debug) SWR_WATCH_WRITE=<hex guest addr>:<hex size>:<present>: at that present (Switch 2 vi2 present count) the
+   range turns read-only; the first write to each 4K page is logged with the writing function and a short host backtrace
+   (recompiled guest functions are F_<guest address>), then the page is made writable again and the write retried. Finds
+   which game code builds a buffer (the oversized effect ribbons in the fleet scenes) */
+static u8* volatile g_ww_lo; static u8* volatile g_ww_hi; static volatile int g_ww_on, g_ww_hits;
+/* every write is caught (not only the first per page): the page is unprotected, the store single-stepped (x86 TF) and the
+   page protected again in the SIGTRAP handler, which logs the writer and the value stored. Disarmed SWR_WATCH_PRESENTS (120) presents later */
+#define WW_NPC 96
+static struct { void* pc; unsigned cnt; } g_ww_pcs[WW_NPC]; static volatile int g_ww_npc;
+static volatile unsigned long long g_ww_present, g_ww_armed_at;
+static __thread u8* t_ww_page; static __thread u8* t_ww_addr; static __thread void* t_ww_pc;
+static void ww_disarm(void){
+  if(!g_ww_on) return; g_ww_on=0; mprotect(g_ww_lo,(size_t)(g_ww_hi-g_ww_lo),PROT_READ|PROT_WRITE);
+  fprintf(stderr,"watch: disarmed, %d writer pcs:\n",g_ww_npc);
+  for(int i=0;i<g_ww_npc;i++){ Dl_info di; unsigned long long off=0; if(dladdr(g_ww_pcs[i].pc,&di)) off=(unsigned long long)((u8*)g_ww_pcs[i].pc-(u8*)di.dli_fbase);
+    fprintf(stderr,"watch:   pc +%llx  %u writes\n",off,g_ww_pcs[i].cnt); } }
+void swr_watch_tick(u64 n){
+  g_ww_present=n;
+  { static long long win=-1; if(win<0){ const char* e=getenv("SWR_WATCH_PRESENTS"); win= e? atoll(e) : 120; }
+    if(g_ww_on && g_ww_armed_at && n>=g_ww_armed_at+(unsigned long long)win) ww_disarm(); }
+  static int parsed=0; static unsigned long long a=0, sz=0, at=~0ull;
+  if(!parsed){ parsed=1; const char* e=getenv("SWR_WATCH_WRITE"); if(!e || sscanf(e,"%llx:%llx:%llu",&a,&sz,&at)!=3) at=~0ull; }
+  if(n!=at || g_ww_on) return;
+  extern u8* g_mem; u8* lo=g_mem+(a&~0xFFFull); u8* hi=g_mem+((a+sz+0xFFF)&~0xFFFull);
+  g_ww_lo=lo; g_ww_hi=hi; g_ww_armed_at=n; g_ww_on=1;
+  if(mprotect(lo,(size_t)(hi-lo),PROT_READ)) fprintf(stderr,"watch: mprotect failed\n");
+  else fprintf(stderr,"watch: armed %llx..%llx at present %llu\n",a&~0xFFFull,(a+sz+0xFFF)&~0xFFFull,n); }
+/* SWR_WATCH_HOT=1: armed from Eden's hot-draw detector (SWR_EVK_PICK_HOT) around that draw's vertex buffer */
+void swr_watch_arm(unsigned long long a, unsigned long long sz){
+  if(g_ww_on) return;
+  extern u8* g_mem; u8* lo=g_mem+(a&~0xFFFull); u8* hi=g_mem+((a+sz+0xFFF)&~0xFFFull);
+  g_ww_lo=lo; g_ww_hi=hi; g_ww_armed_at=g_ww_present; g_ww_on=1;
+  if(mprotect(lo,(size_t)(hi-lo),PROT_READ)) fprintf(stderr,"watch: mprotect failed\n");
+  else fprintf(stderr,"watch: armed %llx..%llx from a hot draw\n",(unsigned long long)(a&~0xFFFull),(unsigned long long)((a+sz+0xFFF)&~0xFFFull)); }
+static int ww_catch(int sig, siginfo_t* si, void* pc, void* uc_){
+  u8* f=(u8*)si->si_addr;
+  if(!g_ww_on || sig!=SIGSEGV || f<g_ww_lo || f>=g_ww_hi) return 0;
+  u8* pg=(u8*)((uintptr_t)f&~(uintptr_t)0xFFF);
+  mprotect(pg,4096,PROT_READ|PROT_WRITE);
+#if defined(__x86_64__)
+  t_ww_page=pg; t_ww_addr=f; t_ww_pc=pc;
+  ((ucontext_t*)uc_)->uc_mcontext.gregs[REG_EFL]|=0x100;   /* trap after the store */
+#endif
+  return 1; }
+static void ww_trap(int sig, siginfo_t* si, void* uc_){
+  (void)sig; (void)si;
+  if(!t_ww_page) return;
+#if defined(__x86_64__)
+  ((ucontext_t*)uc_)->uc_mcontext.gregs[REG_EFL]&=~0x100ull;
+#endif
+  if(g_ww_on) mprotect(t_ww_page,4096,PROT_READ);
+  extern u8* g_mem; int k=-1;
+  for(int i=0;i<g_ww_npc;i++) if(g_ww_pcs[i].pc==t_ww_pc){ k=i; break; }
+  if(k<0 && g_ww_npc<WW_NPC){ k=g_ww_npc; g_ww_pcs[k].pc=t_ww_pc; g_ww_pcs[k].cnt=0; g_ww_npc++; }
+  if(k>=0 && g_ww_pcs[k].cnt++<6){
+    Dl_info di; unsigned long long off=0; if(dladdr(t_ww_pc,&di)) off=(unsigned long long)((u8*)t_ww_pc-(u8*)di.dli_fbase);
+    u32 v; memcpy(&v,t_ww_addr,4); float fv; memcpy(&fv,&v,4);
+    fprintf(stderr,"watch: pc +%llx wrote %llx = %08x (%g)\n",off,(unsigned long long)(t_ww_addr-g_mem),v,fv); }
+  t_ww_page=NULL; }
+
 static void sighandler(int sig, siginfo_t* si, void* uc_){
+  { void* wpc=NULL;
+#if defined(__x86_64__)
+    #include <ucontext.h>
+    wpc=(void*)((ucontext_t*)uc_)->uc_mcontext.gregs[REG_RIP];
+#endif
+    if(ww_catch(sig,si,wpc,uc_)) return; }
   plat_jmpbuf* b=(plat_jmpbuf*)plat_guard_get();
   if(b){
     { extern void gpu_crash_note(void); gpu_crash_note(); }
@@ -599,7 +665,8 @@ void plat_message(const char* text, int error, int wait){
 void plat_install_crash_handler(void){
   struct sigaction sa; memset(&sa,0,sizeof sa); sa.sa_sigaction=sighandler; sa.sa_flags=SA_SIGINFO|SA_ONSTACK;
   static char altstack[65536]; stack_t ss; ss.ss_sp=altstack; ss.ss_size=sizeof altstack; ss.ss_flags=0; sigaltstack(&ss,NULL);
-  sigaction(SIGSEGV,&sa,NULL); sigaction(SIGBUS,&sa,NULL); sigaction(SIGILL,&sa,NULL); sigaction(SIGFPE,&sa,NULL); }
+  sigaction(SIGSEGV,&sa,NULL); sigaction(SIGBUS,&sa,NULL); sigaction(SIGILL,&sa,NULL); sigaction(SIGFPE,&sa,NULL);
+  if(getenv("SWR_WATCH_WRITE") || getenv("SWR_WATCH_HOT")){ struct sigaction st; memset(&st,0,sizeof st); st.sa_sigaction=ww_trap; st.sa_flags=SA_SIGINFO; sigaction(SIGTRAP,&st,NULL); } }
 #endif
 #ifndef _WIN32
 void plat_prof_start(int boot){ (void)boot; }
