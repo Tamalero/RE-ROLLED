@@ -231,6 +231,11 @@ static u32 ioctl_ctrlgpu(u32 cmd, u8* d, u32 n, u8* extra, u32 nextra){
         u8 nt[0xD0]; memset(nt,0,sizeof nt); memcpy(nt,ch,0x70); u32 v;
         v=0x170; memcpy(nt,&v,4); v=0xE; memcpy(nt+4,&v,4); v=0x808; memcpy(nt+0x3C,&v,4); memcpy(nt+0x40,&v,4);   /* SM 8.8: NVN only carries its internal shaders for 0x808 */
         v=0x1000; memcpy(nt+0x28,&v,4); memcpy(&v,ch+0x34,4); v=(v&0x10000)|0x1000; memcpy(nt+0x34,&v,4);
+        /* (starfox) compression_page_size: 128K is Maxwell's (nvgpu gm20b); Pascal and later, Ampere included, use 64K
+           (gp10b). With 128K, NVN padded compressible textures to 128K while Star Fox's streamer packs the texture data
+           at 64K, so every texture descriptor in its pool drifted 64K further past its data (Pepper's checkered trims).
+           SWR_NV_COMP_PAGE_128K=1 = old value */
+        v= getenv("SWR_NV_COMP_PAGE_128K")? 0x20000 : 0x10000; memcpy(nt+0x2C,&v,4);
         u64 f; memcpy(&f,ch+0x50,8); f|=(1ull<<8)|(1ull<<22)|(1ull<<26)|(1ull<<34)|(0xFull<<40); memcpy(nt+0x50,&f,8);
         v=64; memcpy(nt+0xB4,&v,4);   /* TSG subcontexts (bit 22) and 64 VEIDs a TSG: with one, NvRmGpuTSGSubcontextCreate fails (0x11) for
                                          the second queue and NVN leaves that queue without a channel */
