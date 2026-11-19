@@ -1,3 +1,5 @@
+#include <string>
+#include <cstdlib>
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -66,7 +68,14 @@ void FMUL(TranslatorVisitor& v, u64 insn, const IR::F32& src_b, FmzMode fmz_mode
         .fmz_mode = CastFmzMode(fmz_mode),
     };
     IR::F32 value{v.ir.FPMul(op_a, op_b, fp_control)};
-    if (fmz_mode == FmzMode::FMZ && !sat) {
+    // (starfox) SWR_EVK_FORCE_FMZ=1: every multiply as D3D9 FMZ (anything * 0 = 0), to test whether black spots on
+    // shiny surfaces are NaNs from 0 * inf that a lost FMZ flag let through
+    // DEFAULT = FMUL only (run nvF, the tester 11-16: no black blotches on clothes/Arwings and no rainbow on glass; forcing FFMA too
+    // broke the canopy glass/HUD shaders). The FMZ flag of Ampere FMUL is lost somewhere in the lowering (FFMA keeps it).
+    // SWR_EVK_FORCE_FMZ=0: off; =mul (default); =fma: FFMA only; =all: both
+    static const bool force_fmz = [] { const char* e = std::getenv("SWR_EVK_FORCE_FMZ"); const std::string v = e ? e : "mul";
+        return v == "mul" || v == "all" || v == "1"; }();
+    if ((fmz_mode == FmzMode::FMZ || force_fmz) && !sat) {
         // Do not implement FMZ if SAT is enabled, as it does the logic for us.
         // On D3D9 mode, anything * 0 is zero, even NAN and infinity
         const IR::F32 zero{v.ir.Imm32(0.0f)};

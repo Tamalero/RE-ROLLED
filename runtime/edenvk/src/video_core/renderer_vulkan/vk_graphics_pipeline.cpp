@@ -1,3 +1,5 @@
+#include <array>
+#include <vector>
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -5,6 +7,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <span>
@@ -35,6 +39,9 @@
 #else
 #define LAMBDA_FORCEINLINE
 #endif
+
+extern int swr_trace_on;   // (starfox) defined in glue/edenvk_glue.cpp
+extern std::vector<std::array<u64, 4>> swr_last_gfx_images;
 
 namespace Vulkan {
 namespace {
@@ -450,6 +457,15 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
     ASSERT(views.size() == num_image_elements);
     ASSERT(samplers.size() == num_textures);
     texture_cache.FillImageViews(std::span(views.data(), views.size()), false, Spec::has_images);
+    static const bool swr_tiny = std::getenv("SWR_EVK_SKIP_TINYTEX") != nullptr;
+    if (::swr_trace_on || swr_tiny) {   // (starfox) SWR_EVK_TRACE: the images this draw reads (also for SWR_EVK_SKIP_TINYTEX)
+        ::swr_last_gfx_images.clear();
+        for (const auto& v : views) {
+            if (v.id == VideoCommon::NULL_IMAGE_VIEW_ID) continue;
+            const auto& iv = texture_cache.GetImageView(v.id);
+            ::swr_last_gfx_images.push_back({iv.gpu_addr, iv.size.width, iv.size.height, static_cast<u64>(iv.format)});
+        }
+    }
 
     VideoCommon::ImageViewInOut* texture_buffer_it{views.data()};
     const auto bind_stage_info{[&](size_t stage) LAMBDA_FORCEINLINE {
@@ -713,6 +729,17 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
             const auto& attribute = key.state.attributes[index];
             if (!attribute.enabled || !stage_infos[0].loads.Generic(index)) {
                 continue;
+            }
+            if (attribute.Type() == Maxwell::VertexAttribute::Type::UnusedEnumDoNotUseBecauseItWillGoAway) {
+                // (starfox) type 0: the shader side already treats it as Disabled (default values), but it went to
+                // Vulkan with VK_FORMAT_UNDEFINED. Star Fox's enemy engine/weapon particles (fleet scenes) hit this
+                // and their quads blew up to screen size (white-out). Leave it out like a constant attribute.
+                // SWR_EVK_ATTR0_KEEP=1 = the old behaviour
+                static const bool keep = std::getenv("SWR_EVK_ATTR0_KEEP") != nullptr;
+                static int said = 0;
+                if (said < 24) { ++said; std::fprintf(stderr, "edenvk: vertex attribute %zu has type 0 (raw %08x, buffer %u offset %u size %u)%s\n", index,
+                                                      attribute.raw, attribute.buffer.Value(), attribute.offset.Value(), attribute.size.Value(), keep ? "" : ": left out"); }
+                if (!keep) continue;
             }
             vertex_attributes.push_back({
                 .location = static_cast<u32>(index),

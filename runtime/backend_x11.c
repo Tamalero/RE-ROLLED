@@ -133,7 +133,13 @@ void video_init(const char* title){
   XkbSetDetectableAutoRepeat(dpy,True,NULL);
   /* start fullscreen: the window manager reads the state when the window is mapped */
   if(g_want_fs){ XChangeProperty(dpy,win,a_state,XA_ATOM,32,PropModeReplace,(unsigned char*)&a_fs,1); XDefineCursor(dpy,win,g_blank); g_fullscreen=1; }
+  /* (starfox) SWR_WINDOW_POS=x,y: place the window there (X coordinates, e.g. another monitor's origin from xrandr).
+     The size hints say the position is the user's, so the window manager keeps it instead of placing the window itself */
+  int pos_x=0, pos_y=0, want_pos= getenv("SWR_WINDOW_POS") && sscanf(getenv("SWR_WINDOW_POS"),"%d,%d",&pos_x,&pos_y)==2;
+  if(want_pos){ XSizeHints* sh=XAllocSizeHints(); if(sh){ sh->flags=USPosition|PPosition; sh->x=pos_x; sh->y=pos_y; XSetWMNormalHints(dpy,win,sh); XFree(sh); }
+    XMoveWindow(dpy,win,pos_x,pos_y); }
   XMapWindow(dpy,win); XFlush(dpy);
+  if(want_pos){ XMoveWindow(dpy,win,pos_x,pos_y); XFlush(dpy); LOG("window: placed at %d,%d (SWR_WINDOW_POS)\n",pos_x,pos_y); }
   sdl_load();
   g_start=plat_ns();
   extern void gpu_gl_start(void); gpu_gl_start();
@@ -223,6 +229,12 @@ static void key_down(XKeyEvent* e){
 static i32 axis(u64 b, int neg, int pos){ return ((b>>pos)&1? 32767:0) - ((b>>neg)&1? 32767:0); }
 
 void video_poll(void){
+  { /* (starfox) the frame counter and FPS in the window title, twice a second (SWR_NO_TITLE_STATS=1 turns it off) */
+    static u64 last_ns; static int last_frames, off=-1; if(off<0) off=getenv("SWR_NO_TITLE_STATS")!=NULL;
+    u64 now=plat_ns(); if(!off && win && now-last_ns>=500000000ull){
+      double dt= last_ns? (now-last_ns)/1e9 : 0; double fps= dt>0? (g_frames-last_frames)/dt : 0;
+      char t[400]; snprintf(t,sizeof t,"%s | frame %d | %.1f FPS | %.0f s",g_title,g_frames,fps,(now-g_start)/1e9);
+      XStoreName(dpy,win,t); last_ns=now; last_frames=g_frames; } }
   while(XPending(dpy)){ XEvent e; XNextEvent(dpy,&e);
     if(e.type==KeyPress) key_down(&e.xkey);
     else if(e.type==KeyRelease){ KeySym k=XLookupKeysym(&e.xkey,0); key_once(k,0); keys_held&=~keymap(k); }

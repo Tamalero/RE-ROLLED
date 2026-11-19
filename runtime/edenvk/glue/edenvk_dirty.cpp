@@ -12,14 +12,22 @@
 #include <functional>
 #include <mutex>
 #include <unordered_set>
+#include <map>
+#include <iterator>
 #include <vector>
 #include <algorithm>
+#include <ctime>
+#include <cerrno>
 #include "common/common_types.h"
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <linux/fs.h>
+#include <linux/userfaultfd.h>
 #endif
 
 extern "C" {
@@ -37,16 +45,62 @@ std::vector<u64> runs_first, runs_last;   // rebuilt lazily from counts
 bool runs_dirty = true;
 std::unordered_set<u64> self_pages;  // pages Eden itself wrote since the last scan
 std::unordered_set<u64> cached_set;  // pages with a nonzero count (so a scan doesn't walk 32M counters)
+// (starfox) the cached pages as runs {first -> last}, kept up to date on every change instead of copying cached_set into a
+// vector and sorting it before a scan: with Star Fox streaming, the cache changed before nearly every submit and that sort
+// alone was ~20% of all CPU samples (perf, 4090, 11-18), on the thread every submit waits for. SWR_EVK_RUNS_OLD=1 = old way
+std::map<u64, u64> run_map;
+bool runs_old() { static const int v = getenv("SWR_EVK_RUNS_OLD") != nullptr; return v; }
+void run_add(u64 f, u64 l) {
+    auto it = run_map.upper_bound(f);
+    if (it != run_map.begin()) { auto pv = std::prev(it); if (pv->second + 1 >= f) { f = pv->first; if (pv->second > l) l = pv->second; it = run_map.erase(pv); } }
+    while (it != run_map.end() && it->first <= l + 1) { if (it->second > l) l = it->second; it = run_map.erase(it); }
+    run_map.emplace(f, l);
+}
+void run_del(u64 f, u64 l) {
+    auto it = run_map.upper_bound(f);
+    if (it != run_map.begin()) --it;
+    while (it != run_map.end() && it->first <= l) {
+        const u64 a = it->first, b = it->second;
+        if (b < f) { ++it; continue; }
+        it = run_map.erase(it);
+        if (a < f) run_map.emplace(a, f - 1);
+        if (b > l) { run_map.emplace(l + 1, b); break; }
+    }
+}
 #ifndef _WIN32
 int pagemap_fd = -1;
 int clear_fd = -1;
+// (starfox) Linux 6.7+: userfaultfd asynchronous write-protect + PAGEMAP_SCAN (what Wine uses for write watches).
+// The whole guest reservation is registered once; each scan asks only about the cached runs and write-protects again
+// just the pages it reports. The soft-dirty way (clear_refs "4") write-protected the whole process on every scan.
+// SWR_EVK_SOFTDIRTY=1 goes back to soft-dirty
+int uffd = -1;
+int wp_mode = -1;   // -1 not decided, 0 soft-dirty, 1 PAGEMAP_SCAN
 #endif
 
 void ensure() {
     if (!counts) counts = static_cast<u8*>(calloc(AS_PAGES, 1));
 #ifndef _WIN32
     if (pagemap_fd < 0) pagemap_fd = open("/proc/self/pagemap", O_RDONLY);
-    if (clear_fd < 0) clear_fd = open("/proc/self/clear_refs", O_WRONLY);
+    if (wp_mode < 0) {
+        wp_mode = 0;
+        if (!getenv("SWR_EVK_SOFTDIRTY") && pagemap_fd >= 0) {
+            uffd = static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY));
+            uffdio_api api{};
+            api.api = UFFD_API;
+            api.features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED;
+            uffdio_register reg{};
+            reg.range.start = reinterpret_cast<u64>(g_mem);
+            reg.range.len = AS_PAGES << PAGE_BITS;
+            reg.mode = UFFDIO_REGISTER_MODE_WP;
+            if (uffd < 0) logf_(0, "edenvk: write tracking: userfaultfd unavailable (%s), using soft-dirty\n", strerror(errno));
+            else if (ioctl(uffd, UFFDIO_API, &api)) logf_(0, "edenvk: write tracking: no async write-protect (%s), using soft-dirty\n", strerror(errno));
+            else if (ioctl(uffd, UFFDIO_REGISTER, &reg)) logf_(0, "edenvk: write tracking: guest memory can't be registered (%s), using soft-dirty\n", strerror(errno));
+            else { wp_mode = 1; logf_(1, "edenvk: write tracking: userfaultfd async write-protect + PAGEMAP_SCAN\n"); }
+            if (!wp_mode && uffd >= 0) { close(uffd); uffd = -1; }
+        }
+    }
+    if (!wp_mode && clear_fd < 0) clear_fd = open("/proc/self/clear_refs", O_WRONLY);
 #endif
 }
 } // namespace
@@ -57,14 +111,41 @@ void edenvk_dirty_cached(u64 addr, u64 size, int delta) {
     ensure();
     if (!counts) return;
     const u64 first = addr >> PAGE_BITS, last = (addr + size - 1) >> PAGE_BITS;
+    u64 nf = ~0ull, nl = 0;   // pages that just became cached
+    const bool old = runs_old();
+    u64 sf = 0; int sk = 0;   // current segment of pages that changed state: sk 1 = became cached, 2 = left the cache
+    auto flush = [&](u64 end) { if (sk == 1) run_add(sf, end); else if (sk == 2) run_del(sf, end); sk = 0; };
     for (u64 p = first; p <= last && p < AS_PAGES; ++p) {
         const int v = counts[p] + delta;
         const u8 nv = static_cast<u8>(v < 0 ? 0 : v > 255 ? 255 : v);
-        if (!counts[p] && nv) cached_set.insert(p);
-        else if (counts[p] && !nv) cached_set.erase(p);
+        int k = 0;
+        if (!counts[p] && nv) { k = 1; if (old) cached_set.insert(p); if (nf == ~0ull) nf = p; nl = p; }
+        else if (counts[p] && !nv) { k = 2; if (old) cached_set.erase(p); }
+        if (!old && k != sk) { if (sk) flush(p - 1); if (k) { sk = k; sf = p; } }
         counts[p] = nv;
     }
+    if (!old && sk) flush((last < AS_PAGES ? last : AS_PAGES - 1));
     runs_dirty = true;
+#ifndef _WIN32
+    // (starfox) newly cached pages start write-protected: Eden just read them, so their old "written" state means nothing.
+    // Before this, the next scan reported every newly cached page as written, and an image the GPU had produced there
+    // in the meantime (Star Fox's 64^3 LUTs, baked by boot computes) was thrown away and re-uploaded from guest memory
+    // (zeros). sasantos/starfox-recomp found the same ("GPU-owned after a storage write"). SWR_EVK_NO_CACHE_WP=1 = old
+    static const bool off = getenv("SWR_EVK_NO_CACHE_WP") != nullptr;
+    if (wp_mode == 1 && !off && nf != ~0ull) {
+        static std::vector<page_region> vec(64);
+        u64 start = reinterpret_cast<u64>(g_mem) + (nf << PAGE_BITS);
+        const u64 end = reinterpret_cast<u64>(g_mem) + ((nl + 1) << PAGE_BITS);
+        for (int guard = 0; start < end && guard < 64; ++guard) {
+            pm_scan_arg a{};
+            a.size = sizeof a; a.flags = PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC; a.start = start; a.end = end;
+            a.vec = reinterpret_cast<u64>(vec.data()); a.vec_len = vec.size();
+            a.category_mask = PAGE_IS_WRITTEN; a.return_mask = PAGE_IS_WRITTEN;
+            if (ioctl(pagemap_fd, PAGEMAP_SCAN, &a) < 0 || a.walk_end <= start || a.walk_end >= end) break;
+            start = a.walk_end;
+        }
+    }
+#endif
 }
 
 void edenvk_dirty_self(u64 addr, u64 size) {
@@ -76,6 +157,11 @@ void edenvk_dirty_self(u64 addr, u64 size) {
 static void build_runs() {
     if (!runs_dirty) return;
     runs_dirty = false;
+    if (!runs_old()) {
+        runs_first.clear(); runs_last.clear();
+        for (const auto& [f, l] : run_map) { runs_first.push_back(f); runs_last.push_back(l); }
+        return;
+    }
     std::vector<u64> pages(cached_set.begin(), cached_set.end());
     std::sort(pages.begin(), pages.end());
     runs_first.clear();
@@ -86,7 +172,24 @@ static void build_runs() {
     }
 }
 
+static u64 now_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return static_cast<u64>(t.tv_sec) * 1000000000ull + t.tv_nsec; }
+
 void edenvk_dirty_scan(const std::function<void(PAddr, size_t)>& cb) {
+    // (starfox) every scan ends with clear_refs "4", which write-protects the whole process: each thread's next write
+    // to any page faults, and they all queue on the mmap lock (VM 102: threads in lock_mm_and_find_vma, ~1 FPS).
+    // SWR_EVK_DIRTY_MIN_MS=N skips scans closer than N ms to the last one (writes are still caught by the next scan:
+    // the soft-dirty bits stay set until cleared). SWR_EVK_DIRTY_STATS=1 logs scans and their cost every 5 s
+    static int min_ms = -1, stats = 0; static u64 last = 0, n_scan = 0, n_skip = 0, t_scan = 0, t_log = 0;
+    if (min_ms < 0) { const char* e = getenv("SWR_EVK_DIRTY_MIN_MS"); min_ms = e ? atoi(e) : 0; stats = getenv("SWR_EVK_DIRTY_STATS") != nullptr; }
+    const u64 t0 = now_ns();
+    if (stats && t0 - t_log > 5000000000ull) {
+        if (t_log) logf_(0, "edenvk: dirty scans %llu (skipped %llu), %.1f ms in them, last 5 s\n", (unsigned long long)n_scan,
+                         (unsigned long long)n_skip, t_scan / 1e6);
+        t_log = t0; n_scan = n_skip = t_scan = 0;
+    }
+    if (min_ms > 0 && t0 - last < static_cast<u64>(min_ms) * 1000000ull) { ++n_skip; return; }
+    last = t0; ++n_scan;
+    struct Tm { u64 t0; ~Tm() { t_scan += now_ns() - t0; } } tm_{t0};
     std::vector<std::pair<u64, u64>> out;   // page ranges written
     {
         std::scoped_lock l{lk};
@@ -112,6 +215,38 @@ void edenvk_dirty_scan(const std::function<void(PAddr, size_t)>& cb) {
             }
         }
 #else
+        if (wp_mode == 1) {
+            static std::vector<page_region> vec(4096);
+            for (size_t r = 0; r < runs_first.size(); ++r) {
+                u64 start = reinterpret_cast<u64>(g_mem) + (runs_first[r] << PAGE_BITS);
+                const u64 end = reinterpret_cast<u64>(g_mem) + ((runs_last[r] + 1) << PAGE_BITS);
+                while (start < end) {
+                    pm_scan_arg a{};
+                    a.size = sizeof a;
+                    a.flags = PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC;
+                    a.start = start;
+                    a.end = end;
+                    a.vec = reinterpret_cast<u64>(vec.data());
+                    a.vec_len = vec.size();
+                    a.category_mask = PAGE_IS_WRITTEN;
+                    a.return_mask = PAGE_IS_WRITTEN;
+                    const long n = ioctl(pagemap_fd, PAGEMAP_SCAN, &a);
+                    if (n < 0) {   // a part that isn't registered (replaced mapping?): register it again, count it all written
+                        static int said; if (said < 4) { said++; logf_(0, "edenvk: write tracking: scan of %llx-%llx failed (%s)\n", (unsigned long long)(start - reinterpret_cast<u64>(g_mem)), (unsigned long long)(end - reinterpret_cast<u64>(g_mem)), strerror(errno)); }
+                        uffdio_register reg{};
+                        reg.range.start = start; reg.range.len = end - start; reg.mode = UFFDIO_REGISTER_MODE_WP;
+                        if (ioctl(uffd, UFFDIO_REGISTER, &reg)) {}
+                        for (u64 p = (start - reinterpret_cast<u64>(g_mem)) >> PAGE_BITS; p < ((end - reinterpret_cast<u64>(g_mem)) >> PAGE_BITS); ++p) emit(p);
+                        break;
+                    }
+                    for (long i = 0; i < n; ++i)
+                        for (u64 p = (vec[i].start - reinterpret_cast<u64>(g_mem)) >> PAGE_BITS; p < ((vec[i].end - reinterpret_cast<u64>(g_mem)) >> PAGE_BITS); ++p) emit(p);
+                    if (a.walk_end <= start || a.walk_end >= end) break;
+                    start = a.walk_end;   // the vector filled up: go on from where it stopped
+                }
+            }
+            self_pages.clear();
+        } else {
         if (pagemap_fd < 0 || clear_fd < 0) return;
         std::vector<u64> e;
         for (size_t r = 0; r < runs_first.size(); ++r) {
@@ -123,8 +258,12 @@ void edenvk_dirty_scan(const std::function<void(PAddr, size_t)>& cb) {
                 if (e[i] & (1ull << 55)) emit(runs_first[r] + i);
         }
         if (write(clear_fd, "4", 1) != 1) {}
-#endif
         self_pages.clear();
+        }
+#endif
+#ifdef _WIN32
+        self_pages.clear();
+#endif
     }
     for (auto& [a, b] : out) cb(a << PAGE_BITS, (b - a) << PAGE_BITS);
 }

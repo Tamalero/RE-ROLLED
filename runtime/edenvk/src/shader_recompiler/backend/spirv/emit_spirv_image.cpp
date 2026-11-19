@@ -1,3 +1,4 @@
+#include <cstdlib>
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -353,10 +354,48 @@ Id Emit(MethodPtrType sparse_ptr, MethodPtrType non_sparse_ptr, EmitContext& ctx
     if (!sparse) {
         return Decorate(ctx, inst, (ctx.*non_sparse_ptr)(result_type, std::forward<Args>(args)...));
     }
+    // (starfox) SWR_EVK_SPARSE_PLAIN=1: sample with the plain op even when the predicate is wanted; "resident" then comes
+    // from the zero rule alone (any channel non-zero). Tells a driver difference between sparse and plain samples apart
+    // from the predicate's effect
+    static const bool plain = std::getenv("SWR_EVK_SPARSE_PLAIN") != nullptr;
+    if (plain) {
+        const Id value{Decorate(ctx, inst, (ctx.*non_sparse_ptr)(result_type, args...))};
+        const auto same = [](Id a, Id b) { return a.value == b.value; };
+        const bool is_f = same(result_type, ctx.F32[4]) || same(result_type, ctx.F32[1]);
+        const u32 n = (same(result_type, ctx.F32[4]) || same(result_type, ctx.U32[4])) ? 4 : 1;
+        Id any_nz{};
+        for (u32 i = 0; i < n; ++i) {
+            const Id c{n == 1 ? value : ctx.OpCompositeExtract(is_f ? ctx.F32[1] : ctx.U32[1], value, i)};
+            const Id nz{is_f ? ctx.OpFUnordNotEqual(ctx.U1, c, ctx.f32_zero_value) : ctx.OpINotEqual(ctx.U1, c, ctx.u32_zero_value)};
+            any_nz = i == 0 ? nz : ctx.OpLogicalOr(ctx.U1, any_nz, nz);
+        }
+        sparse->SetDefinition(any_nz);
+        sparse->Invalidate();
+        return value;
+    }
     const Id struct_type{ctx.TypeStruct(ctx.U32[1], result_type)};
     const Id sample{(ctx.*sparse_ptr)(struct_type, std::forward<Args>(args)...)};
     const Id resident_code{ctx.OpCompositeExtract(ctx.U32[1], sample, 0U)};
-    sparse->SetDefinition(ctx.OpImageSparseTexelsResident(ctx.U1, resident_code));
+    Id resident{ctx.OpImageSparseTexelsResident(ctx.U1, resident_code)};
+    // (starfox) Eden's images are never Vulkan-sparse, so this always said "resident" and Star Fox's streamed textures
+    // sampled their never-loaded tiles (unmapped guest pages, read as zeros) as black instead of falling back to a
+    // coarser mip. A texel that is zero in every channel counts as not resident — DEFAULT ON (runs nvC–nvF, 11-16: Pepper's
+    // black spots gone, no side effects seen); SWR_EVK_SPARSE_ZERO=0 turns it off
+    static const bool zero_rule = [] { const char* e = std::getenv("SWR_EVK_SPARSE_ZERO"); return !e || std::atoi(e) != 0; }();
+    if (zero_rule) {
+        const Id value{ctx.OpCompositeExtract(result_type, sample, 1U)};
+        const auto same = [](Id a, Id b) { return a.value == b.value; };
+        const bool is_f = same(result_type, ctx.F32[4]) || same(result_type, ctx.F32[1]);
+        const u32 n = (same(result_type, ctx.F32[4]) || same(result_type, ctx.U32[4])) ? 4 : 1;
+        Id any_nz{};
+        for (u32 i = 0; i < n; ++i) {
+            const Id c{n == 1 ? value : ctx.OpCompositeExtract(is_f ? ctx.F32[1] : ctx.U32[1], value, i)};
+            const Id nz{is_f ? ctx.OpFUnordNotEqual(ctx.U1, c, ctx.f32_zero_value) : ctx.OpINotEqual(ctx.U1, c, ctx.u32_zero_value)};
+            any_nz = i == 0 ? nz : ctx.OpLogicalOr(ctx.U1, any_nz, nz);
+        }
+        resident = ctx.OpLogicalAnd(ctx.U1, resident, any_nz);
+    }
+    sparse->SetDefinition(resident);
     sparse->Invalidate();
     Decorate(ctx, inst, sample);
     return ctx.OpCompositeExtract(result_type, sample, 1U);

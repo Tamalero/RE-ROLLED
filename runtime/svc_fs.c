@@ -133,11 +133,22 @@ static FILE* rf_open(const char* path){
   if(openf[lru].f) fclose(openf[lru].f);
   openf[lru].f=fopen(path,"rb"); openf[lru].path=path; openf[lru].last=++openclk; return openf[lru].f; }
 
+/* (starfox) SWR_ROMFS_STATS=1: every 5 s, reads / MB / time inside pread / slowest read / time waiting for the lock.
+   Star Fox's streamed textures arrive after the scenes that sample them (11-18): is the loader starved on I/O? */
+static int g_rst=-1; static u64 g_rst_t0, g_rst_n, g_rst_b, g_rst_io, g_rst_max, g_rst_wait;
+static void rst_note(u64 t_req, u64 t_lock, u64 t_done, u64 bytes){
+  if(g_rst<0) g_rst= getenv("SWR_ROMFS_STATS")!=NULL; if(!g_rst) return;
+  __atomic_add_fetch(&g_rst_n,1,__ATOMIC_RELAXED); __atomic_add_fetch(&g_rst_b,bytes,__ATOMIC_RELAXED);
+  __atomic_add_fetch(&g_rst_io,t_done-t_lock,__ATOMIC_RELAXED); __atomic_add_fetch(&g_rst_wait,t_lock-t_req,__ATOMIC_RELAXED);
+  if(t_done-t_lock>g_rst_max) g_rst_max=t_done-t_lock;
+  if(!g_rst_t0) g_rst_t0=t_done;
+  if(t_done-g_rst_t0>=5000000000ull){ u64 n=g_rst_n, b=g_rst_b, io=g_rst_io, w=g_rst_wait, mx=g_rst_max; g_rst_n=g_rst_b=g_rst_io=g_rst_wait=g_rst_max=0; g_rst_t0=t_done;
+    LOG("romfs stats 5s: %llu reads, %.1f MB, pread %.0f ms (max %.1f ms), lock wait %.0f ms\n",(unsigned long long)n,b/1048576.0,io/1e6,mx/1e6,w/1e6); } }
 int romfs_read(u64 off, void* dst, u64 size){
   u8* d=dst;
-  if(rraw){ pm_lock(&g_romlock); int r=plat_pread(rraw,d,size,off); pm_unlock(&g_romlock); return r<0? -1 : 0; }
+  if(rraw){ u64 t0=plat_ns(); pm_lock(&g_romlock); u64 t1=plat_ns(); int r=plat_pread(rraw,d,size,off); pm_unlock(&g_romlock); rst_note(t0,t1,plat_ns(),size); return r<0? -1 : 0; }
   if(off<rmeta_size){ u64 n=rmeta_size-off; if(n>size) n=size; memcpy(d,rmeta+off,n); d+=n; off+=n; size-=n; }
-  pm_lock(&g_romlock);
+  u64 rt0=plat_ns(), rsz=size; pm_lock(&g_romlock); u64 rt1=plat_ns();
   while(size){
     int lo=0, hi=nrfiles-1, k=-1;
     while(lo<=hi){ int m=(lo+hi)/2; if(rfiles[m].off<=off){ k=m; lo=m+1; } else hi=m-1; }
@@ -154,7 +165,7 @@ int romfs_read(u64 off, void* dst, u64 size){
     if(!fp || plat_pread(fp,d,n,off-f->off)<(int)n){ memset(d,0,n); }
     d+=n; off+=n; size-=n;
   }
-  pm_unlock(&g_romlock);
+  pm_unlock(&g_romlock); rst_note(rt0,rt1,plat_ns(),rsz);
   return 0;
 }
 

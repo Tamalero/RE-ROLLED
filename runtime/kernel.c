@@ -4,6 +4,9 @@
 /* HLE kernel: handles, objects, guest threads (1:1 with host threads), sync (events, mutex/condvar, address
    arbiter) and the SVCs games really call */
 #include "rt.h"
+#ifndef _WIN32
+#include <fcntl.h>   /* (starfox) swr_heaptrace */
+#endif
 
 PMutex g_klock;
 u64 g_title_id = 0x0100000000001000ull;
@@ -642,6 +645,19 @@ static void hle_nvrm_trace(CPU* RESTRICT c, u64 entry){
   if(strstr(g_nt[k].nm,"SetPreemptionModes") && a0>=0x10000) LOG("nvrm:   target %llx\n",(unsigned long long)gr64(gr64(a0)+80));
   if(!strcmp(g_nt[k].nm,"NvOsDrvIoctl") && (u32)a1==0xc0184102 && a2>=0x10000) LOG("nvrm:   alloc_space {pages %x, page size %x, flags %x, offset %llx}\n",gr32(a2),gr32(a2+4),gr32(a2+8),(unsigned long long)gr64(a2+16));
   u64 lr=c->x[30]; int show=g_nt[k].n<=cap;
+  /* (starfox) nn::wsi::nv's plugin callbacks find their window slot by the plugin window's first word: log it */
+  if(show && strstr(g_nt[k].nm,"nn3wsi2nv") && guest_ok(a0,32))
+    LOG("nvrm:   window %llx: %llx %llx %llx %llx\n",(unsigned long long)a0,(unsigned long long)gr64(a0),(unsigned long long)gr64(a0+8),
+        (unsigned long long)gr64(a0+16),(unsigned long long)gr64(a0+24));
+  if(show && strstr(g_nt[k].nm,"GetSyncpointShimRoAddress") && guest_ok(a0,8) && guest_ok(gr64(a0)+48,8))   /* (starfox) the address space's method */
+    LOG("nvrm:   address space %llx vtable %llx, method +48 = %llx\n",(unsigned long long)a0,(unsigned long long)gr64(a0),(unsigned long long)gr64(gr64(a0)+48));
+  if(show && strstr(g_nt[k].nm,"nn3wsi2nv18OnWindowInitialize") && a2<=8){   /* (starfox) the TextureInfo entries, 40 bytes each */
+    for(u64 i=0;i<a2;i++){ u64 e=a1+i*40; if(!guest_ok(e,40)) break; LOG("nvrm:   texture %llu:",(unsigned long long)i);
+      for(int w=0;w<10;w++) LOG(" %x",gr32(e+w*4)); LOG("\n"); } }
+  if(show && strstr(g_nt[k].nm,"nn3wsi2nv") && getenv("SWR_SF_SLOTS")){   /* (starfox) the slot table at SWR_SF_SLOTS, 8 slots of 0x128 */
+    u64 t=strtoull(getenv("SWR_SF_SLOTS"),0,16); LOG("nvrm:   slots:");
+    for(int i=0;i<8;i++) if(guest_ok(t+8+i*0x128,16)) LOG(" [%d] %llx/%x",i,(unsigned long long)gr64(t+8+i*0x128),gr32(t+8+i*0x128+8)&0xff);
+    LOG("\n"); }
   int alloc=!strcmp(g_nt[k].nm,"NvRmMemHandleAllocAttr"); u64 ua= alloc && guest_ok(a1,76)? gr64(a1+68) : 0, usz= alloc && guest_ok(a1,76)? gr64(a1+20) : 0;
   if(alloc) g_cgam_a=g_cgam_sz=0;
   if(strstr(g_nt[k].nm,"CreateGpuAccessibleMemory")){ g_cgam_a=a2; g_cgam_sz=a3; }   /* AllocAttr makes the memory GPU accessible with this */
@@ -655,6 +671,25 @@ static void hle_nvrm_trace(CPU* RESTRICT c, u64 entry){
     if(show) LOG("nvrm:   handle %u, memory %llx size %llx\n",id,(unsigned long long)ua,(unsigned long long)usz);
     if(ua && usz && g_nnmh<NMH_MAX){ g_nmh[g_nnmh].id=id; g_nmh[g_nnmh].a=ua; g_nmh[g_nnmh].sz=usz; g_nnmh++; } }
   if(show && c->pc==lr) LOG("nvrm: %s -> %llx\n",g_nt[k].nm,(unsigned long long)c->x[0]); }
+
+/* (starfox, debug) SWR_HEAPTRACE=<file>: every call of a guest function whose recompiled C was patched to call this
+   (a wrapper around the original, so direct BL calls are caught too, which g_disp hooks miss). One line per call:
+   op ('A' alloc after it returned, 'F' free before it runs, others free-form), guest thread, args, result, lr and the
+   caller's lr (frame chain). Unbuffered write() per line, so a crash loses nothing */
+#ifdef _WIN32
+void swr_heaptrace(CPU* c, int op, u64 a0, u64 a1, u64 a2, u64 ret, u64 lr, u64 fp){ (void)c;(void)op;(void)a0;(void)a1;(void)a2;(void)ret;(void)lr;(void)fp; }
+#else
+void swr_heaptrace(CPU* c, int op, u64 a0, u64 a1, u64 a2, u64 ret, u64 lr, u64 fp){
+  static int fd=-2; static u64 seq;
+  if(fd==-2){ const char* p=getenv("SWR_HEAPTRACE"); fd= p? open(p,O_WRONLY|O_CREAT|O_TRUNC|O_APPEND|O_CLOEXEC,0644) : -1;
+    if(p) LOG("heaptrace: %s -> %s\n",p,fd>=0? "open" : "failed"); }
+  if(fd<0) return;
+  u64 lr2= fp && fp+16<=AS_SIZE? *(u64*)(g_mem+fp+8) : 0;
+  KThread* t=kthread_cur(); (void)c;
+  char b[200]; int n=snprintf(b,sizeof b,"%llu %c t%llu %llx %llx %llx -> %llx lr %llx %llx\n",(unsigned long long)__atomic_add_fetch(&seq,1,__ATOMIC_RELAXED),op,
+    (unsigned long long)(t? t->id : 0),(unsigned long long)a0,(unsigned long long)a1,(unsigned long long)a2,(unsigned long long)ret,(unsigned long long)lr,(unsigned long long)lr2);
+  if(n>0 && write(fd,b,(size_t)n)<0){} }
+#endif
 
 /* SWR_TRACE_FN=addr,addr,... (hex guest addresses): logs the arguments and the result of those functions */
 #define TF_MAX 16
@@ -687,7 +722,11 @@ void hle_install(void){
   { const char* e=getenv("SWR_TRACE_FN"); while(e && *e && g_ntf<TF_MAX){ u64 a=strtoull(e,(char**)&e,16);
       if(a>=g_code_lo && a<g_code_hi && !(a&3)){ GuestFn* d=&g_disp[(a-g_code_lo)/4]; if(*d){ g_tf[g_ntf].a=a; g_tf[g_ntf].f=*d; g_ntf++; *d=hle_fn_trace; } }
       while(*e==',' || *e==' ') e++; } }
+  int nhw=0;
   for(int i=0;i<g_ngsyms;i++){ const char* nm=(const char*)GP(g_gstr[g_gsyms[i].mod]+g_gsyms[i].name_off); u64 a=g_gsyms[i].addr;
+    /* (starfox) Switch 2's hardware Opus decoder on the host's libopus (hle_hwopus.c) */
+    { extern GuestFn hle_hwopus_find(const char*, u64); GuestFn h=hle_hwopus_find(nm,a);
+      if(h && a>=g_code_lo && a<g_code_hi && !(a&3)){ g_disp[(a-g_code_lo)/4]=h; nhw++; continue; } }
     if(heap_fn_wanted(nm) && !getenv("SWR_NO_HEAP_LOCK") && a>=g_code_lo && a<g_code_hi && !(a&3) && g_nhl<HL_MAX){
       GuestFn* d=&g_disp[(a-g_code_lo)/4]; if(*d && *d!=hle_heap_locked){ if(!g_nhl) pm_init(&g_hl_m); g_hl[g_nhl].a=a; g_hl[g_nhl].f=*d; g_nhl++; *d=hle_heap_locked; }
       continue; }
@@ -699,6 +738,7 @@ void hle_install(void){
     int with_info= strstr(nm,"ShowControllerSupport") && strstr(nm,"ControllerSupportResultInfo");
     g_disp[(a-g_code_lo)/4]= with_info? hle_ctrl_support : hle_ctrl_other; n++;
     LOG("hle: %s at %llx\n",nm,(unsigned long long)a); }
+  if(nhw) LOG("hle: %d nn::codec::opus::hw functions answered on the host's libopus\n",nhw);
   if(g_nhl) LOG("hle: %d sead::ExpHeap functions run under one lock (threads that share a core on the switch run at once here)\n",g_nhl);
   (void)n; }
 

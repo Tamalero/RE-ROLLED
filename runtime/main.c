@@ -13,6 +13,9 @@ const char* g_runtime_version=SWR_RUNTIME_VERSION;
 #include "rt.h"
 #include "audio.h"
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <execinfo.h>   /* (starfox) crash_report backtrace */
+#endif
 static int g_opt_null_trap;   /* null_trap= in the ini */
 
 const SwrModule* g_mod;
@@ -67,6 +70,10 @@ static u64 guest_ns_raw(u64 r){ return g_vt_av+(u64)((double)(r-g_vt_ar)*g_vt_s)
 
 u64 guest_ns(void){
   u64 r=plat_ns()-g_t0, v;
+  /* (starfox) without the recording clock, CLOCK_MONOTONIC is already monotonic across threads: skip the shared CAS
+     below. Star Fox's threads poll the tick nonstop and that one contended cache line was 32% of all samples on VM 102
+     (perf, 11-17). SWR_VT_CAS=1 = always take it */
+  { static int cas=-1; if(cas<0) cas= getenv("SWR_VT_CAS")!=NULL; if(!g_vt_mi && !cas) return r; }
   if(!g_vt_mi){ v=r; } else { pm_lock(&g_vt_m); v=guest_ns_raw(r); pm_unlock(&g_vt_m); }
   u64 m=__atomic_load_n(&g_vt_max,__ATOMIC_RELAXED);
   while(v>m){ if(__atomic_compare_exchange_n(&g_vt_max,&m,v,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) return v; }
@@ -134,6 +141,12 @@ void crash_report(void* host_pc, void* fault, int sig){
   { extern void mem_report(char*,int); char mr[200]; mem_report(mr,sizeof mr); logf_(0,"  memory: %s\n",mr);
 #ifdef _WIN32
     { extern char __ImageBase; u64 b=(u64)(size_t)&__ImageBase, p=(u64)(size_t)host_pc; if(p>=b && p<b+0x10000000ull) logf_(0,"  in the runtime itself (exe offset +%llx), thread %s\n",(unsigned long long)(p-b), kthread_cur()? "of the game" : "of the runtime (GPU, audio or window)"); }
+#else
+    /* (starfox) module + offset of the faulting pc and a host backtrace, for addr2line on the same binary (crashes
+       inside the runtime or Eden carry no game-function hint) */
+    { char mn[128]; u64 off; if(plat_addr_base((u64)(size_t)host_pc,mn,sizeof mn,&off)) logf_(0,"  host pc in %s +%llx\n",mn,(unsigned long long)off);
+      void* bt[24]; int n=backtrace(bt,24);
+      for(int i=0;i<n;i++){ if(plat_addr_base((u64)(size_t)bt[i],mn,sizeof mn,&off)) logf_(0,"  #%d %s +%llx\n",i,mn,(unsigned long long)off); else logf_(0,"  #%d %p\n",i,bt[i]); } }
 #endif
     if(ga && ga<0x1000000ull) logf_(0,"  the address is a null pointer plus an offset: the game probably got NULL from its allocator (out of memory?). If the game needs more memory than the console's 3.2 GB (Tears of the Kingdom), try memory_gb=6 in the .ini; older games can break with it, so leave it at 0 for those\n"); }
   if(g_mod){ /* closest recompiled fn below host pc */
@@ -409,6 +422,7 @@ static void build_dispatch(void){
 void services_init(void){
   extern void svc_core_init(void), svc_hid_init(void), svc_fs_init(void), svc_vi_init(void), svc_pl_init(void);
   svc_core_init(); svc_hid_init(); svc_fs_init(); svc_vi_init(); nv_init(); svc_pl_init();
+  { extern void svc_nx2audio_init(void); svc_nx2audio_init(); }   /* (starfox) Switch 2 audio output: auddmg:u, audsmx:u */
 }
 
 static void split_path(const char* argv0){
@@ -471,6 +485,9 @@ int swr_main(int argc, char** argv){
       FILE* f=fopen(p,"w"); if(f){ extern void gpu_gl_stall_report(void); fprintf(f,"second %d, frames %d\n",tick/60,g_frames); g_log_redirect=f; gpu_gl_stall_report(); kernel_dump_threads(); g_log_redirect=NULL; fclose(f); } }
     /* auto diag only with diag=1, F5 always works */
     { extern int g_opt_diag; if(g_opt_diag && (tick==60*20 || tick==60*40)){ extern void gpu_gl_dump_rts(void); gpu_gl_dump_rts(); } }
+    { /* (starfox) SWR_DUMP_AT=s1,s2,...: dump the render targets at those seconds too (float stats included) */
+      static int at[8], nat=-1; if(nat<0){ nat=0; const char* e=getenv("SWR_DUMP_AT"); while(e && *e && nat<8){ at[nat++]=atoi(e); e=strchr(e,','); if(e) e++; } }
+      for(int q=0;q<nat;q++) if(at[q]>0 && tick==60*at[q]){ extern void gpu_gl_dump_rts(void); gpu_gl_dump_rts(); } }
     /* after jumping out of a driver crash the driver can keep a lock it never lets go of, and the game just stops
        with no image. the shader is on the skip list already, so close with a message instead of hanging forever */
     { extern volatile int g_driver_recovered; static int lf=-1, still; if(!g_driver_recovered || g_frames!=lf){ lf=g_frames; still=0; }

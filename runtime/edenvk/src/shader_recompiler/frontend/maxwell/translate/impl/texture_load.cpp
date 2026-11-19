@@ -1,3 +1,4 @@
+#include <cstdlib>
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -146,7 +147,12 @@ void Impl(TranslatorVisitor& v, u64 insn, bool is_bindless) {
         ++dest_reg;
     }
     if (tld.sparse_pred != IR::Pred::PT) {
-        v.ir.SetPred(tld.sparse_pred, v.ir.LogicalNot(v.ir.GetSparseFromOp(sample)));
+        {   // (starfox) SWR_EVK_SPARSE_POSITIVE=1: write "resident" (Ampere's sense, as Star Fox's shaders read it) instead of
+            // Maxwell's "not resident"
+            static const bool positive = std::getenv("SWR_EVK_SPARSE_POSITIVE") != nullptr;
+            const IR::U1 resident{v.ir.GetSparseFromOp(sample)};
+            v.ir.SetPred(tld.sparse_pred, positive ? resident : v.ir.LogicalNot(resident));
+        }
     }
 }
 } // Anonymous namespace

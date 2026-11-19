@@ -215,6 +215,9 @@ public:
     void UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t size);
 
     /// Blit an image with the given parameters
+    /// (starfox) DLSS stand-in: blit the newest 2D image at one GPU address over the one at another, whole size
+    bool SwrBlitByAddress(GPUVAddr src_addr, GPUVAddr dst_addr);
+
     bool BlitImage(const Tegra::Engines::Fermi2D::Surface& dst,
                    const Tegra::Engines::Fermi2D::Surface& src,
                    const Tegra::Engines::Fermi2D::Config& copy);

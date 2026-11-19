@@ -11,6 +11,8 @@
 #include "common/bit_field.h"
 #include "common/common_types.h"
 
+extern "C" int swr_tic_no_base_layer;   // (starfox) set by the glue for Switch 2 titles (edenvk_glue.cpp)
+
 namespace Tegra::Texture {
 
 enum class TextureFormat : u32 {
@@ -267,7 +269,12 @@ struct TICEntry {
         return depth_minus_1 + 1;
     }
 
-    constexpr u32 BaseLayer() const {
+    u32 BaseLayer() const {
+        // (starfox) Switch 2 descriptors carry other data in Maxwell's layer-base bits (word 2 bits 16-20 read 4 on
+        // ordinary textures: base layer 32), so every such texture became a 33-layer array whose start Eden moved 32
+        // layers back. Star Fox's 4096x11264 font atlas then grew to 1.45 GB, and flushing it overwrote the game's
+        // heap. The runtime's OpenGL decoder ignores the base layer too. SWR_EVK_TIC_BASELAYER=1 reads it again
+        if (swr_tic_no_base_layer) return 0;
         return layer_base_0_2 | layer_base_3_7 << 3 | layer_base_8_10 << 8;
     }
 

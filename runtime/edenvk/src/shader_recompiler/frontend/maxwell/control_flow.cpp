@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <optional>
 #include <string>
@@ -256,8 +257,22 @@ void CFG::AnalyzeLabel(FunctionId function_id, Label& label) {
 bool CFG::InspectVisitedBlocks(FunctionId function_id, const Label& label) {
     const Location pc{label.address};
     Function& function{functions[function_id]};
-    const auto it{
-        std::ranges::find_if(function.blocks, [pc](auto& block) { return block.Contains(pc); })};
+    // (starfox) was a linear find_if over every block, once per label: O(n^2) on Star Fox's big uber-shaders, the top
+    // cost of the GPU thread on the VM (12-27% in perf). The blocks are sorted by begin and don't overlap, so search
+    // back from upper_bound: the first non-empty block that ends at or before pc ends the search (empty blocks, the
+    // function entry's and the dispatcher's, contain nothing and are stepped over). SWR_EVK_CFG_LINEAR=1 = the old scan
+    static const bool swr_linear = std::getenv("SWR_EVK_CFG_LINEAR") != nullptr;
+    auto it{function.blocks.end()};
+    if (swr_linear) {
+        it = std::ranges::find_if(function.blocks, [pc](auto& block) { return block.Contains(pc); });
+    } else {
+        auto up{function.blocks.upper_bound(pc, Compare{})};
+        while (up != function.blocks.begin()) {
+            --up;
+            if (up->Contains(pc)) { it = up; break; }
+            if (up->begin < up->end && up->end <= pc) break;
+        }
+    }
     if (it == function.blocks.end()) {
         // Address has not been visited
         return false;

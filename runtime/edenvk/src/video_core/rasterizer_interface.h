@@ -155,6 +155,11 @@ public:
         return false;
     }
 
+    /// (starfox) DLSS stand-in: copy the render target at one GPU address over another (scaled)
+    virtual bool SwrBlitByAddress(u64 src_addr, u64 dst_addr) {
+        return false;
+    }
+
     /// Attempt to use a faster method to perform a surface copy
     [[nodiscard]] virtual bool AccelerateSurfaceCopy(
         const Tegra::Engines::Fermi2D::Surface& src, const Tegra::Engines::Fermi2D::Surface& dst,

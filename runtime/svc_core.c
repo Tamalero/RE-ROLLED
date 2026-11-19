@@ -963,13 +963,19 @@ static int hwopus_disp(SvcObj* o, IpcCtx* c){
     case 0: case 4: out_obj(c,hwopus_open(in32(c,0),in32(c,4),NULL,0)); return 0;
     case 2: case 6: buf_in(c,0,&a,&s); out_obj(c,hwopus_open(0,0,(a && s>=16)? GP(a) : NULL,c->cmd==6)); return 0;
     case 1: case 3: case 5: case 7: case 8: case 9: out32(c,0x10000); return 0;
+    /* (starfox) 100: Switch 2's nn::codec::hwacod asks for its codec manager here. With no object the game's proxy
+       called through null (jump to 0) while sizing the Opus decoder's work buffer. A stub that answers ok with zeros;
+       its commands show in the log as "[not implemented] IHardwareAudioCodecManager cmd N" */
+    case 100: out_obj(c,quiet("IHardwareAudioCodecManager")); return 0;
   }
   return quiet_ok(o,c); }
 
 static SvcObj* new_hwopus(void){ return svcobj_new("hwopus",hwopus_disp,0); }
 
 static int bsd_disp(SvcObj* o, IpcCtx* c){ (void)o;
-  switch(c->cmd){ case 0: out32(c,0); return 0; case 1: return 0; case 2: out32(c,(u32)-1); out32(c,106); return 0; }
+  /* 36: Switch 2 titles (Star Fox) register with this instead of 0; its first word looks like the socket library's config
+     version (0x1000b). Answered as RegisterClient: a failure here makes the game abort at start-up (svcBreak, result 0x2a2). */
+  switch(c->cmd){ case 0: case 36: out32(c,0); return 0; case 1: return 0; case 2: out32(c,(u32)-1); out32(c,106); return 0; }
   out32(c,(u32)-1); out32(c,106); return 0; }
 
 static SvcObj* new_bsd(void){ return svcobj_new("bsd",bsd_disp,0); }

@@ -5,6 +5,8 @@
 #pragma once
 #include <atomic>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -52,13 +54,26 @@ public:
     const u8* GetSpan(const DAddr a, std::size_t) const { return GetPointer<u8>(a); }
     void ReadBlock(DAddr a, void* d, size_t n) { if (auto* p = GetPointer<u8>(a)) std::memcpy(d, p, n); else std::memset(d, 0, n); }
     void ReadBlockUnsafe(DAddr a, void* d, size_t n) { ReadBlock(a, d, n); }
-    void WriteBlock(DAddr a, const void* s, size_t n) { if (auto* p = GetPointer<u8>(a)) { std::memcpy(p, s, n); SwrDeviceWritten(a, n); } }
-    void WriteBlockUnsafe(DAddr a, const void* s, size_t n) { if (auto* p = GetPointer<u8>(a)) std::memcpy(p, s, n); }
+    void WriteBlock(DAddr a, const void* s, size_t n) { if (SwrWbSkip(a, n)) return; if (auto* p = GetPointer<u8>(a)) { std::memcpy(p, s, n); SwrDeviceWritten(a, n); } }
+    void WriteBlockUnsafe(DAddr a, const void* s, size_t n) { if (SwrWbSkip(a, n)) return; if (auto* p = GetPointer<u8>(a)) std::memcpy(p, s, n); }
     Asid RegisterProcess(Memory::Memory*) { return Asid{0}; }
     void UnregisterProcess(Asid) {}
     void UpdatePagesCachedCount(DAddr a, size_t n, s32 d) { edenvk_dirty_cached(a, n, d); }
     void UpdatePagesCachedBatch(std::span<const std::pair<DAddr, size_t>> r, s32 d) { for (auto& [a, n] : r) edenvk_dirty_cached(a, n, d); }
 private:
+    // (starfox, debug) Eden writing guest memory back (buffer/texture downloads): SWR_EVK_WB_LOG=1 logs writes >= 4 KB,
+    // SWR_EVK_WB_MAX=N drops writes bigger than N bytes (semaphores and queries are a few bytes). For the tutorial-load
+    // heap corruption hunt
+    static bool SwrWbSkip(DAddr a, size_t n) {
+        static int mode = -1; static size_t mx = 0, mn = 4096; static int said = 0;
+        if (mode < 0) { const char* e = std::getenv("SWR_EVK_WB_MAX"); mx = e ? std::strtoull(e, nullptr, 0) : 0;
+                        const char* l = std::getenv("SWR_EVK_WB_LOG"); if (l && std::atoi(l) > 1) mn = std::strtoull(l, nullptr, 0); else if (l && *l == '0') mn = 0;
+                        mode = (e ? 1 : 0) | (l ? 2 : 0); }
+        if (!mode || n < mn) return mode & 1 ? n > mx : false;
+        const bool skip = (mode & 1) && n > mx;
+        if ((mode & 2) && said < 400) { ++said; std::fprintf(stderr, "edenvk: write-back %llx size %llx%s\n", (unsigned long long)a, (unsigned long long)n, skip ? " (dropped)" : ""); }
+        return skip;
+    }
     static u8* Base() { return Memory::SwrGuestBase(); }
     DeviceInterface* device_inter{};
 };

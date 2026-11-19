@@ -128,6 +128,11 @@ public:
         return SlotId{index};
     }
 
+    // SwitchRecomp (starfox): is this slot in use? (operator[] only checks in debug builds)
+    [[nodiscard]] bool IsStored(SlotId id) const noexcept {
+        return id.Value() / 64 < stored_bitset.size() && ((stored_bitset[id.Value() / 64] >> (id.Value() % 64)) & 1) != 0;
+    }
+
     void erase(SlotId id) noexcept {
         values[id.Value()].object.~T();
         free_list.push_back(id.Value());

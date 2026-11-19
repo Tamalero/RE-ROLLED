@@ -1405,7 +1405,12 @@ static u32 st_jump(Ctx* c, u32 i, const Op* op){
   u64 w=c->w[i]; int id=op->id;
   if(id!=O_BRA && id!=O_SYNC && id!=O_BRK) return 0;
   if(B(w,16,3)==7 && B(w,19,1)) return 0;                   /* never runs */
+  /* (starfox) pop_tgt exists only after the static stack resolution ran: a SYNC/BRK without it (Star Fox's
+     16379-instruction title vertex shader) read NULL+4*i on the GPU thread and crashed the runtime. Unknown or
+     out-of-shader targets: not structurable, the general path takes the shader */
+  if(id!=O_BRA && !c->pop_tgt) return ~0u;
   u32 t= id==O_BRA? bra_target(w,i) : c->pop_tgt[i];
+  if(t>c->nwords) return ~0u;
   if(t<=i) return ~0u;                                       /* backward branch or unreachable pop */
   u32 nx=i+1; while(nx<c->nwords && !IDX_OK(nx)) nx++;
   return t==nx? 0 : t; }                                     /* branch to i+1, no-op */
@@ -1479,7 +1484,9 @@ char* shader_to_glsl(const u8* code, u32 max_bytes, int stage, ShaderInfo* si){
       c->indent=sp+1;
       c->nest=sp;   /* forward only, so writes in any branch already clear the labels as we go */
       const Op* op=decode(c->w[i]);
-      if(!op){ c->si->unsupported++; emitl(c,"/* unknown %016llx */",(unsigned long long)c->w[i]); continue; }
+      if(!op){ c->si->unsupported++; if(!c->si->first_unsupported[0]) snprintf(c->si->first_unsupported,64,"unknown %016llx at %u",(unsigned long long)c->w[i],i); /* (starfox) name it */
+        if(getenv("SWR_UNKNOWN_OPS")){ static u32 seen[256]; static int ns; u32 top=(u32)(c->w[i]>>48); int k=0; for(;k<ns;k++) if(seen[k]==top) break; if(k==ns && ns<256){ seen[ns++]=top; { extern void logf_(int, const char*, ...); logf_(1,"shader: unknown Maxwell word %016llx (top %04x) at %u\n",(unsigned long long)c->w[i],top,i); } } }
+        emitl(c,"/* unknown %016llx */",(unsigned long long)c->w[i]); continue; }
       u32 t=st_jump(c,i,op);
       if(t){ if(jt[i]!=~0u){ u64 w=c->w[i]; u32 pg=B(w,16,3); if(jt[i]) t=jt[i];
           emitl(c,"if(%s) {", pg==7? "false" : B(w,19,1)? P(c,pg) : T("(!%s)",P(c,pg)));
@@ -1505,7 +1512,9 @@ char* shader_to_glsl(const u8* code, u32 max_bytes, int stage, ShaderInfo* si){
     else if(opens){ c->indent=2; emitl(c,"case %uu:",i); c->indent=3; }   /* no 'pc = i; break;', fall through */
     if(is_leader(c,i)) memset(c->wtag,0,sizeof c->wtag);
     const Op* op=decode(c->w[i]);
-    if(!op){ c->si->unsupported++; emitl(c,"/* unknown %016llx */",(unsigned long long)c->w[i]); continue; }
+    if(!op){ c->si->unsupported++; if(!c->si->first_unsupported[0]) snprintf(c->si->first_unsupported,64,"unknown %016llx at %u",(unsigned long long)c->w[i],i); /* (starfox) name it */
+        if(getenv("SWR_UNKNOWN_OPS")){ static u32 seen[256]; static int ns; u32 top=(u32)(c->w[i]>>48); int k=0; for(;k<ns;k++) if(seen[k]==top) break; if(k==ns && ns<256){ seen[ns++]=top; { extern void logf_(int, const char*, ...); logf_(1,"shader: unknown Maxwell word %016llx (top %04x) at %u\n",(unsigned long long)c->w[i],top,i); } } }
+        emitl(c,"/* unknown %016llx */",(unsigned long long)c->w[i]); continue; }
     emit_tracked(c,i,c->w[i],op);
     int id=op->id; u64 w=c->w[i];
     if(!flow && id==O_EXIT && B(w,16,3)==7 && !B(w,19,1)) exit_end=c->out.n;

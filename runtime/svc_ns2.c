@@ -95,7 +95,12 @@ static int image_size(const u32* p, u32 count, u64* size, u64* align){
   for(int i=8;i<16;i++) if(p[i]) return 0;
   u64 w=(p[2]&0xFFFF)+1, h=(p[2]>>16)+1, gobs=p[5]; if(gobs<(w*4+63)/64 || gobs>4096) return 0;
   u64 bh=1ull<<p[4]; u64 one=gobs*64*((h+bh-1)&~(bh-1)); one=(one+0xFFF)&~0xFFFull;
-  *size= getenv("SWR_NS2_IMG_LAYERS")? one*p[6] : one; if(align){ *align=64*bh; if(*align<0x1000) *align=0x1000; } return 1; }
+  /* (starfox) the alignment was 64 x the block height (0x2000 at block height 7). Star Fox's window places its 3840x2160
+     textures 0x1000 apart in its pool, and nn::wsi's NativeWindow::Initialize checks each offset against this alignment:
+     with 0x2000 it failed, the window's slot was given back and the first OnAcquireTexture called a null window (jump to 0).
+     4 KB satisfies both games (an offset aligned to 0x2000 is aligned to 0x1000). SWR_NS2_IMG_ALIGN_BH=1 restores the old rule */
+  *size= getenv("SWR_NS2_IMG_LAYERS")? one*p[6] : one;
+  if(align){ *align= getenv("SWR_NS2_IMG_ALIGN_BH")? 64*bh : 0x1000; if(*align<0x1000) *align=0x1000; } return 1; }
 
 /* ============================================================ syncpoint cache: 192 counters the GPU's syncpoints
    are copied into, in two transfer memories (requests in rw, values and acks in ro), refreshed every millisecond */
@@ -137,6 +142,7 @@ static int sync_disp(SvcObj* o, IpcCtx* c){   /* ISyncpointSupervisor */
 /* ============================================================ GPU session, worker */
 typedef struct { int as[8], as_reg[8]; u64 dev_name[256]; u8 dev_used[256]; KEvent* ev[64]; SvcObj* worker; } GpuDevs;
 static GpuDevs g_dev;
+u64 nv_native_addr(u32 h);
 typedef struct { u32 as; u64 gva, size; u32 mem; } GpuMap;
 static GpuMap g_maps[32768]; static u32 g_nmaps;
 typedef struct { u64 gva, size, cpu; } Sparse; static Sparse g_sparse[64]; static u32 g_nsparse;
@@ -151,6 +157,10 @@ static void ev_sig(u32 i){ if(i<64 && g_dev.ev[i]) kevent_signal(g_dev.ev[i]); }
 static int kind_select(u8 req, u8 fb, u8* sel){
   if(req==fb && (req==0 || req==1 || req==3 || req==6)){ *sel=req; return 1; }
   if((req==8 && fb==6) || (req==0xB && fb==1) || (req==0xC && fb==3)){ *sel=fb; return 1; }
+  /* (starfox) Star Fox's compressible pools ask (9, 6) and (0xD, 4). Refused, NvRmGpuMappingModify failed 38 times, an NVN
+     pool heap never got memory and the tutorial load ended in the game's own "Out of memory ... 0 bytes" (svcBreak).
+     Compression isn't emulated: the fallback kind is used, as for the pairs above. SWR_NS2_KIND_STRICT=1 refuses them again */
+  if(((req==9 && fb==6) || (req==0xD && fb==4)) && !getenv("SWR_NS2_KIND_STRICT")){ *sel=fb; return 1; }
   return 0; }
 /* guest memory the GPU may use carries attribute 0x20 (svc 0x80) */
 static int gpu_accessible(u64 a, u64 end){
@@ -177,11 +187,26 @@ static int worker_disp(SvcObj* o, IpcCtx* c){   /* IGpuWorker */
       else if(e<b || e==~0ull) rc=K_INVSIZE; else if(g_nmaps>=32768) rc=K_OUTOFRES;
       else { rc= nv_native_map(b,mem,off,e-b+1)? K_INVMEM : 0; if(!rc) g_maps[g_nmaps++]=(GpuMap){as,b,e-b+1,mem}; }
       ev_sig(note);
+      { static int lg=-1; if(lg<0) lg= getenv("SWR_AS_MAP_LOG")!=NULL;   /* (starfox) every 4K map, uncapped */
+        if(lg) LOG("ns2 map %llx-%llx mem %u off %llx cpu %llx kind %x rc %x\n",(unsigned long long)b,(unsigned long long)e,mem,(unsigned long long)off,
+                   (unsigned long long)nv_native_addr(mem),sel,rc); }
       { static int said; if(said<sw2_cap(6)){ said++; LOG("switch 2: GPU map %llx-%llx -> memory %u + %llx, kind %x (%x)\n",(unsigned long long)b,(unsigned long long)e,mem,(unsigned long long)off,sel,rc); } }
       out32(c,sel); return rc; }
     case 212: { /* NormalModifyGpuMemory4K: the kind only (our page table has none) */
       u64 b=W64(c,3), e=W64(c,5); u8 sel=0; int rc=K_NOTFOUND;
-      if(kind_select((u8)W(c,7),(u8)W(c,8),&sel)) for(u32 i=0;i<g_nmaps;i++) if(g_maps[i].as==W(c,2) && b>=g_maps[i].gva && e<g_maps[i].gva+g_maps[i].size){ rc=0; break; }
+      int ks=kind_select((u8)W(c,7),(u8)W(c,8),&sel);
+      if(ks) for(u32 i=0;i<g_nmaps;i++) if(g_maps[i].as==W(c,2) && b>=g_maps[i].gva && e<g_maps[i].gva+g_maps[i].size){ rc=0; break; }
+      if(rc){ /* (starfox) why it failed: SWR_NS2_KIND_LOG=1. Star Fox asks 38 times (128 MB ranges) and gets 0xf201, then its
+                 NvRmGpuMappingModify fails. SWR_NS2_MODIFY_LAX=1 answers success (fallback kind) when any map or sparse
+                 region overlaps the range: our page table keeps no kinds anyway */
+        static int lg=-1, lax=-1; if(lg<0){ lg=getenv("SWR_NS2_KIND_LOG")!=NULL; lax=getenv("SWR_NS2_MODIFY_LAX")!=NULL; }
+        u32 ov=0, inside=0; u64 cov=0; for(u32 i=0;i<g_nmaps;i++) if(g_maps[i].as==W(c,2) && g_maps[i].gva<=e && g_maps[i].gva+g_maps[i].size>b){ ov++;
+          u64 lo= g_maps[i].gva>b? g_maps[i].gva : b, hi= g_maps[i].gva+g_maps[i].size-1<e? g_maps[i].gva+g_maps[i].size-1 : e; cov+=hi-lo+1; }
+        for(u32 i=0;i<g_nsparse;i++) if(g_sparse[i].gva<=e && g_sparse[i].gva+g_sparse[i].size>b) inside++;
+        if(lg){ static int n; if(n<60){ n++; LOG("switch 2: modify kind %llx-%llx as %u req %x fb %x: %s, %u maps overlap (%llu of %llu KB), %u sparse regions\n",
+          (unsigned long long)b,(unsigned long long)e,W(c,2),W(c,7)&0xFF,W(c,8)&0xFF,ks? "no single map holds it" : "kind pair unknown",ov,
+          (unsigned long long)(cov>>10),(unsigned long long)((e-b+1)>>10),inside); } }
+        if(lax && (ov || inside)){ if(!ks) sel=(u8)W(c,8); rc=0; } }
       ev_sig(W(c,10)); out32(c,sel); return rc; }
     /* 214 CreateSparseRegion {as, first, last, ...}, done through the event in word 11; 215 destroys it. The graphics
        server backs these itself on the console (render targets live there, Mario Kart World makes several). Here
@@ -198,6 +223,7 @@ static int worker_disp(SvcObj* o, IpcCtx* c){   /* IGpuWorker */
     case 213: { /* NormalUnmapGpuMemory4K */
       u64 b=W64(c,3), e=W64(c,5), n=0; int rc=K_NOTFOUND;
       for(u32 i=0;i<g_nmaps;i++) if(g_maps[i].as==W(c,2) && g_maps[i].gva==b && e-b+1==g_maps[i].size){ nv_native_unmap(b,g_maps[i].size); n=g_maps[i].size; g_maps[i]=g_maps[--g_nmaps]; rc=0; break; }
+      { static int lg=-1; if(lg<0) lg= getenv("SWR_AS_MAP_LOG")!=NULL; if(lg) LOG("ns2 unmap %llx-%llx rc %x\n",(unsigned long long)b,(unsigned long long)e,rc); }
       ev_sig(W(c,8)); out64(c,n); return rc; }
   }
   return ns2_unknown(o,c); }

@@ -30,7 +30,7 @@ import nxloader, codegen
 
 RT = os.path.join(HERE, 'runtime')
 RUNTIME_SRC = ['plat', 'mem', 'kernel', 'ipc', 'svc_core', 'audio', 'svc_hid', 'svc_fs', 'svc_vi', 'nvdrv', 'svc_ns2', 'sm86', 'gpu', 'gpu_engines',
-               'gpu_3d', 'loader', 'main', 'nvn_hook', 'nvn_glue']
+               'gpu_3d', 'loader', 'main', 'nvn_hook', 'nvn_glue', 'hle_hwopus', 'svc_nx2audio']
 ABI = 1
 # portable compilers next to us: tcc\, the GCC package (gcc\), w64devkit
 CC_DIRS = [os.path.join(HERE, *d) for d in (('tcc',), ('tools', 'tcc'), ('gcc', 'bin'), ('gcc', 'Library', 'bin'),
@@ -303,11 +303,17 @@ def build_runtime(cc, out, target_win, backend, say, opt='2'):
     # hwopus: libopus (BSD), same rule as OpenH264
     op = os.path.join(RT, 'opus', 'win' if target_win else 'lin')
     opus = os.path.isfile(os.path.join(op, 'libopus.a')) and backend in ('win32', 'x11', 'headless')
+    # (starfox) no runtime/opus/lin/libopus.a: link the system's shared libopus where it has one (Arch ships no static lib)
+    sys_opus = (not opus and not target_win and backend in ('x11', 'headless') and not os.environ.get('SWR_NO_SYSTEM_OPUS')
+                and any(os.path.exists(p) for p in ('/usr/lib/libopus.so', '/usr/lib64/libopus.so', '/usr/lib/x86_64-linux-gnu/libopus.so')))
+    if sys_opus: opus = True
     # VP9 WebM movies: indexed from RomFS and decoded with libvpx (BSD), linked when runtime/vp9/<os>/libvpx.a exists
     vp = os.path.join(RT, 'vp9', 'win' if target_win else 'lin')
     vp9 = os.path.isfile(os.path.join(vp, 'libvpx.a')) and backend in ('win32', 'x11', 'headless')
     cmd = [cc] + ([] if target_win else ['-std=gnu17']) + ['-O' + opt, '-w', '-fno-strict-aliasing', '-Wl,-S', '-I', RT, '-I', os.path.join(RT, 'bcn'), '-I', os.path.join(RT, 'spvc'), '-I', os.path.join(RT, 'oh264', 'include'), '-I', os.path.join(RT, 'opus', 'include')] + srcs + ['-o', out]
     if target_win and backend == 'win32': cmd += ['-DSWR_RECORD_AUDIO']
+    # (starfox) SWR_RUNTIME_DEBUG=1: keep symbols and line info in the runtime (crash offsets -> addr2line)
+    if os.environ.get('SWR_RUNTIME_DEBUG'): cmd = [x for x in cmd if x != '-Wl,-S'] + ['-g']
     if not h264: cmd += ['-DSWR_NO_H264']
     if not opus: cmd += ['-DSWR_NO_OPUS']
     if vp9: cmd += ['-DSWR_HAVE_VP9', '-I', os.path.join(RT, 'vp9', 'include')]
@@ -318,7 +324,7 @@ def build_runtime(cc, out, target_win, backend, say, opt='2'):
     nvn_lin = os.path.join(HERE, 'build', 'nvn_lin', 'libnvn.a')   # tools/build_nvn.py --linux
     if not target_win and backend == 'x11' and os.path.isfile(nvn_lin) and not os.environ.get('SWR_NO_NVN'): cmd += ['-DSWR_HAVE_NVN', nvn_lin, '-lstdc++', '-ldl', '-lpthread']
     if h264: cmd += h264_libs
-    if opus: cmd += [os.path.join(op, 'libopus.a')]
+    if opus: cmd += ['-lopus'] if sys_opus else [os.path.join(op, 'libopus.a')]
     if vp9: cmd += [os.path.join(vp, 'libvpx.a')]
     if edenvk: cmd += evk_libs + (['-luuid', '-lole32', '-lshell32', '-lntdll'] if target_win else [])
     if spvc or h264 or edenvk:

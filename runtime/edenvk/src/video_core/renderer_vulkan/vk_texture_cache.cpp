@@ -1,3 +1,6 @@
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -2778,9 +2781,27 @@ Sampler::Sampler(TextureCacheRuntime& runtime, const Tegra::Texture::TSCEntry& t
     const f32 max_anisotropy = std::clamp(tsc.MaxAnisotropy(), 1.0f, 16.0f);
     default_anisotropy = static_cast<f32>(1U << tsc.max_anisotropy);
 
-    const VkFilter mag_filter{MaxwellToVK::Sampler::Filter(tsc.mag_filter)};
-    const VkFilter min_filter{MaxwellToVK::Sampler::Filter(tsc.min_filter)};
-    const VkSamplerMipmapMode mipmap_mode{MaxwellToVK::Sampler::MipmapMode(tsc.mipmap_filter)};
+    VkFilter mag_filter{MaxwellToVK::Sampler::Filter(tsc.mag_filter)};
+    VkFilter min_filter{MaxwellToVK::Sampler::Filter(tsc.min_filter)};
+    VkSamplerMipmapMode mipmap_mode{MaxwellToVK::Sampler::MipmapMode(tsc.mipmap_filter)};
+    {   // (starfox) blocky textures: are Switch 2 samplers decoded as nearest? SWR_EVK_SAMPLER_LOG=1 logs the first 24
+        // samplers (raw words + decoded filters/LOD); SWR_EVK_FORCE_LINEAR=1 makes every sampler linear (A/B test)
+        static const bool log = std::getenv("SWR_EVK_SAMPLER_LOG") != nullptr;
+        static const bool lin = std::getenv("SWR_EVK_FORCE_LINEAR") != nullptr;
+        static int said = 0;
+        if (log && said < 24) {
+            ++said;
+            u32 w[8]; std::memcpy(w, &tsc, sizeof w);
+            std::fprintf(stderr, "edenvk: sampler %08x %08x %08x %08x: mag %d min %d mip %d lod %.2f..%.2f bias %.2f aniso %.0f\n", w[0], w[1], w[2], w[3],
+                         static_cast<int>(mag_filter), static_cast<int>(min_filter), static_cast<int>(mipmap_mode), tsc.MinLod(), tsc.MaxLod(),
+                         tsc.LodBias(), tsc.MaxAnisotropy());
+        }
+        if (lin && tsc.depth_compare_enabled == 0) {
+            mag_filter = VK_FILTER_LINEAR;
+            min_filter = VK_FILTER_LINEAR;
+            if (tsc.mipmap_filter != TextureMipmapFilter::None) mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        }
+    }
 
     const VkSamplerAddressMode wrap_u{
         MaxwellToVK::Sampler::WrapMode(device, tsc.wrap_u, tsc.mag_filter)};
@@ -2822,6 +2843,13 @@ Sampler::Sampler(TextureCacheRuntime& runtime, const Tegra::Texture::TSCEntry& t
         min_lod = tsc.MinLod();
         max_lod = tsc.MaxLod();
     }
+    // (starfox, debug) SWR_EVK_FORCE_LOD0=1: every sampler reads the base level only (blocky textures: coarse LOD picked,
+    // or blocky base data?)
+    // SWR_EVK_FORCE_LOD=<n>: only level n (are the guest mip offsets right? level 1+ garbage = mip layout bug)
+    static const bool lod0 = std::getenv("SWR_EVK_FORCE_LOD0") != nullptr;
+    static const int lodn = [] { const char* e = std::getenv("SWR_EVK_FORCE_LOD"); return e ? std::atoi(e) : -1; }();
+    if (lod0) { min_lod = 0.0f; max_lod = 0.25f; }
+    if (lodn >= 0) { min_lod = static_cast<f32>(lodn); max_lod = static_cast<f32>(lodn) + 0.25f; }
     base_ci = VkSamplerCreateInfo{
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
         .pNext = nullptr,
@@ -2832,7 +2860,7 @@ Sampler::Sampler(TextureCacheRuntime& runtime, const Tegra::Texture::TSCEntry& t
         .addressModeU = wrap_u,
         .addressModeV = wrap_v,
         .addressModeW = wrap_p,
-        .mipLodBias = tsc.LodBias(),
+        .mipLodBias = tsc.LodBias() + [] { const char* e = std::getenv("SWR_EVK_LOD_BIAS"); return e ? static_cast<f32>(std::atof(e)) : 0.0f; }(),   // (starfox, debug)
         .anisotropyEnable = static_cast<VkBool32>(max_anisotropy > 1.0f),
         .maxAnisotropy = max_anisotropy,
         .compareEnable = static_cast<VkBool32>(tsc.depth_compare_enabled),

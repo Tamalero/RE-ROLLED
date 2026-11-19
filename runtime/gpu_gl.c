@@ -448,7 +448,10 @@ static void tex_upload(Tex* t){ st_tex_up+=t->size;
       u8* src=malloc(lsz? lsz : 1);
       if(!lin || !src){ free(lin); free(src); static int said; if(said<sw2_cap(4)){ said++; LOG("gpu: out of memory uploading texture %ux%ux%u (%llu MB): skipped\n",t->w,t->h,t->d,(unsigned long long)(lsz>>20)); } off+= t->bl? lsz : (u64)t->pitch*th; continue; }
       gmem_read(t->gva+off,src,lsz);
-      if(t->target==GL_TEXTURE_3D && t->zero3d){ for(u64 k=0;k<lsz;k++) if(src[k]){ t->zero3d=0; break; }
+      /* (starfox) "empty" = fewer than 1 in 4096 bytes set: Star Fox's 64^3 grading LUTs hold 3 stray non-zero values out of
+         a million (whatever bakes them isn't emulated); used as they were, every pixel graded to black. SWR_STRICT_ZERO3D=1: old rule */
+      if(t->target==GL_TEXTURE_3D && t->zero3d){ static int strict=-1; if(strict<0) strict=getenv("SWR_STRICT_ZERO3D")!=NULL;
+        u64 nzb=0, lim= strict? 0 : lsz/4096; for(u64 k=0;k<lsz;k++) if(src[k] && ++nzb>lim){ t->zero3d=0; break; }
         if(!t->zero3d && was_zero3d){ static int said; if(said<sw2_cap(16)){ said++; LOG("gpu: 3D texture %ux%ux%u at %llx got its data in memory (frame %u)\n",t->w,t->h,t->d,(unsigned long long)t->gva,g_frame); } } }
       if(t->bl){ u32 lbd=t->bd; while(lbd>0 && ld<=(1u<<(lbd-1))) lbd--;   /* 3D: block depth (LUTs) */
         DsJob dj={lin,src,lsz,rowb,th,lbh,lbd}; pf_run(ds_rows,&dj,ld*th,(u32)((256u<<10)/(rowb? rowb : 1))); }
@@ -888,6 +891,16 @@ static Tex* tex_from_tic_(u32* tic){
      say 15 levels, the mip chain built from them couldn't be allocated and the miis had black faces */
   { u32 ml=max_levels(w,h,type==2? d : 1); if(levels>ml) levels=ml; }
   GlFmt f=tic_format(tic[0],srgb);
+  /* (starfox) a depth texture whose descriptor has address 0 (Star Fox's 1600x900 scene depth view: TIC 701253b0 00000000
+     00640000 ..., likely a compressible pool whose GPU address a stubbed ns2 call answered with 0). Unbound, the depth
+     linearisation pass wrote the far value (65504) everywhere and the composite after it came out black. Use the depth
+     render target of that size the game drew to most recently. SWR_NO_NULL_DEPTH_FIX=1 turns it off */
+  if(!gva && f.bpp && w>1 && h>1){ static int nd; if(nd<3){ nd++; LOG("gpu: texture %ux%u with address 0: tic0 %08x, depth=%d bpp=%u. Depth targets:",w,h,tic[0],f.depth,f.bpp);
+      int n=0; for(int k=0;k<TEXH && n<8;k++) for(Tex* t=texh[k];t && n<8;t=t->next) if(t->is_rt && (t->fkey&0x10000)){ n++; LOG(" %llx %ux%u%s",(unsigned long long)t->gva,t->w,t->h,t->is_rt? " rt" : ""); }
+      LOG("%s\n",n? "" : " none"); } }
+  if(!gva && f.bpp && f.depth && w<=16384 && h<=16384 && !getenv("SWR_NO_NULL_DEPTH_FIX")){
+    Tex* best=NULL; for(int k=0;k<TEXH;k++) for(Tex* t=texh[k];t;t=t->next) if(t->is_rt && (t->fkey&0x10000) && t->w==w && t->h==h && (!best || t->last_used>best->last_used)) best=t;   /* depth RTs: fkey bit 16 (rt_texture) */
+    if(best){ static int nl; if(nl<4){ nl++; LOG("gpu: depth texture %ux%u with address 0: using the depth target at %llx\n",w,h,(unsigned long long)best->gva); } return best; } }
   /* garbage TIC (bad format, null address, silly size): return null instead of uploading hundreds of MB of junk */
   if(!f.bpp || !gva || w>16384 || h>16384 || d>2048 || levels>15){ return NULL; }
   /* a pitch shorter than a row (header version 0 texture buffers keep the high half of the width there) would make
@@ -2617,6 +2630,8 @@ static void tr_textures(GpuChannel* ch, int stage, Sh* sh){
     trace_note("  %s tex%d: sampler type%u%s%s  tic fmt=%05x %ux%ux%u type=%u levels=%u srgb=%u addr=%llx swz=%03x -> %s #%d %ux%u  tsc %08x %08x %08x\n",stage==0?"vs":"fs",i,
       st->type,st->array?" array":"",st->shadow?" shadow":"",tic[0]&0x7FFFF,(tic[4]&0xFFFF)+1,(tic[5]&0xFFFF)+1,((tic[5]>>16)&0x3FFF)+1,(tic[4]>>23)&0xF,((tic[3]>>28)&0xF)+1,(tic[4]>>22)&1,
       (unsigned long long)(((u64)(tic[2]&0xFFFF)<<32)|tic[1]),(tic[0]>>19)&0xFFF,t? (t->is_rt? "RT" : "tex") : "NULL",tr_tex_id(t),t?t->w:0,t?t->h:0,tsc[0],tsc[1],tsc[2]);
+    if(!t) trace_note("    (starfox) NULL texture: handle %08x tic@%llx = %08x %08x %08x %08x %08x %08x %08x %08x\n",handle,(unsigned long long)(tic_base+(handle&0xFFFFF)*32ull),
+      tic[0],tic[1],tic[2],tic[3],tic[4],tic[5],tic[6],tic[7]);
     /* small 3D textures (colour grading LUTs, atmosphere volumes) go into the trace as floats: vol_<addr>_WxHxD.f32 */
     if(t && t->target==GL_TEXTURE_3D && (u64)TW(t)*TH(t)*t->d<=262144){ static u64 vd[64]; static int nvd, vgen=-1; if(vgen!=g_tr_gen){ vgen=g_tr_gen; nvd=0; }
       int k=0; for(;k<nvd;k++) if(vd[k]==t->gva) break;
@@ -3538,6 +3553,16 @@ static int present_addr(u64 cpu_addr, int w, int h){
   trace_note("PRESENT %llx %dx%d -> %s %llx\n",(unsigned long long)cpu_addr,w,h,best?"rt":"(none, CPU)",(unsigned long long)(best?best->gva:0));
   if(g_opt_show_rt<0) g_opt_show_rt= getenv("SWR_SHOW_RT")? atoi(getenv("SWR_SHOW_RT")) : 0;
   if(best && g_opt_show_rt>0 && g_view_rt && g_view_rt!=best && g_frame-g_view_frame<600){ Tex* v=g_view_rt; v->last_used=g_frame; g_blit_rt=1; blit_to_screen(v->id,1,(int)v->w,(int)v->h); g_blit_rt=0; g_last_is_rt=1; st_pres_rt++; return 1; }
+  { /* (starfox, debug) SWR_PRESENT_GVA=<hex>: show the render target at that GPU address instead of the presented image.
+       Star Fox's finished 1600x900 frame (0x4504000) never reaches its 3840x2160 window texture (the upscale is missing) */
+    static u64 pg=~0ull; if(pg==~0ull){ const char* e=getenv("SWR_PRESENT_GVA"); pg= e? strtoull(e,NULL,16) : 0; }
+    if(pg){ Tex* o=NULL; for(int k=0;k<TEXH && !o;k++) for(Tex* t=texh[k];t;t=t->next) if(t->is_rt && t->gva==pg){ o=t; break; }
+      if(o){ o->last_used=g_frame; if(best) best->last_used=g_frame;
+        /* the present's crop is for the 3840x2160 window texture: applied to this target it flipped between a cut-off,
+           stretched image and the whole one every other present. Show the whole target */
+        i32 sv[4]; for(int q=0;q<4;q++){ sv[q]=g_vi_crop[q]; g_vi_crop[q]=0; }
+        g_blit_rt=1; blit_to_screen(o->id,1,(int)o->w,(int)o->h); g_blit_rt=0; g_last_is_rt=1; st_pres_rt++;
+        for(int q=0;q<4;q++) g_vi_crop[q]=sv[q]; return 1; } } }
   if(best){ best->last_used=g_frame; g_blit_rt=1; blit_to_screen(best->id,1,(int)best->w,(int)best->h); g_blit_rt=0; g_last_is_rt=1; st_pres_rt++; return 1; }
   st_pres_cpu++;
   static int said; if(said<sw2_cap(3)){ said++;
@@ -3581,6 +3606,16 @@ static void dump_rts(void){
     { u32 gw, gh, gd; gl_level_dims(GL_TEXTURE_2D,t->id,0,&gw,&gh,&gd); if(gw!=w || gh!=h) LOG("  rt %llx: the GL texture is %ux%u\n",(unsigned long long)t->gva,gw,gh); }
     LOG("  rt %llx %ux%u fmt=%x used=%u  average color=(%llu,%llu,%llu,a%llu)  non-black=%llu%%\n",(unsigned long long)t->gva,t->w,t->h,t->fkey,t->last_used,
       (unsigned long long)(sr/np),(unsigned long long)(sg/np),(unsigned long long)(sb/np),(unsigned long long)(sa/np),(unsigned long long)(nz*100/np));
+    { /* (starfox) the real values: float min/max/mean per channel, NaN and Inf counts (an exposure or light value that
+         overflowed shows here, the 8-bit dump clips it) */
+      float* fp=malloc(np*16); if(fp){ glReadPixels(0,0,(GLsizei)w,(GLsizei)h,GL_RGBA,GL_FLOAT,fp);
+        double mn[4]={1e30,1e30,1e30,1e30}, mx[4]={-1e30,-1e30,-1e30,-1e30}, sm[4]={0}; u64 nan[4]={0}, inf[4]={0};
+        for(size_t k=0;k<np;k++) for(int ch=0;ch<4;ch++){ float v=fp[k*4+ch]; if(v!=v){ nan[ch]++; continue; } if(v>3e38f || v<-3e38f){ inf[ch]++; continue; }
+          if(v<mn[ch]) mn[ch]=v; if(v>mx[ch]) mx[ch]=v; sm[ch]+=v; }
+        LOG("     float: R %.4g..%.4g mean %.4g | G %.4g..%.4g mean %.4g | B %.4g..%.4g mean %.4g | A %.4g..%.4g | NaN %llu/%llu/%llu/%llu Inf %llu/%llu/%llu/%llu\n",
+          mn[0],mx[0],sm[0]/np,mn[1],mx[1],sm[1]/np,mn[2],mx[2],sm[2]/np,mn[3],mx[3],
+          (unsigned long long)nan[0],(unsigned long long)nan[1],(unsigned long long)nan[2],(unsigned long long)nan[3],(unsigned long long)inf[0],(unsigned long long)inf[1],(unsigned long long)inf[2],(unsigned long long)inf[3]);
+        free(fp); } }
     /* downscaled, max 480 wide */
     u32 step=(w+479)/480; if(!step) step=1; u32 ow=w/step, oh=h/step; char path[256]; snprintf(path,sizeof path,"captures/rt_%d_%02d_%llx_%ux%u.ppm",ndump,i,(unsigned long long)t->gva,t->w,t->h);
     FILE* f=fopen(path,"wb"); if(f){ fprintf(f,"P6\n%u %u\n255\n",ow,oh); for(u32 y=0;y<oh;y++) for(u32 x=0;x<ow;x++){ u8* q=px+(((size_t)(h-1-y*step))*w+x*step)*4; fwrite(q,1,3,f); } fclose(f); }
@@ -4221,6 +4256,32 @@ static u8 g_cs_cb_[8][0x10000]; static u32 g_cs_cbn[8];
 
 static int cs_cb_read(u32 idx, u32 off, u32* out){ if(idx<8 && off+4<=g_cs_cbn[idx]){ memcpy(out,g_cs_cb_[idx]+off,4); return 1; } return 0; }
 
+/* (starfox) DLSS stand-in. Star Fox upscales its finished 1600x900 image to the 3840x2160 window texture with a compute
+   shader on tensor cores (HMMA 0x23c, LDSM 0x83b and two more matrix ops), which sm86/OpenGL can't translate: the dispatch
+   was dropped and the window stayed black. When such a dispatch fails, blit the finished image (SWR_DLSS_SRC, default the
+   1600x900 target at 0x81311d2000) into the window textures (3840x2160 targets at 0x81_0xxxxxxx), into the present's crop
+   when one is set. Linear filter for now (Eglantine started the same way); real DLSS (NGX on RTX) or FSR later.
+   SWR_NO_DLSS_STANDIN=1 turns it off */
+static void dlss_standin(u64 key){
+  static int off=-1; static u64 srcva, dstva; if(off<0){ off=getenv("SWR_NO_DLSS_STANDIN")!=NULL; const char* e=getenv("SWR_DLSS_SRC"); srcva= e? strtoull(e,NULL,16) : 0x81311d2000ull;
+    e=getenv("SWR_DLSS_DST"); dstva= e? strtoull(e,NULL,16) : 0x81226f1000ull; }   /* the trace: DLSS writes 1920x1080 0x81226f1000, the UI is drawn on it, a LUT pass writes the window texture */
+  if(off) return;
+  Tex* src=NULL; for(int k=0;k<TEXH;k++) for(Tex* t=texh[k];t;t=t->next) if(t->is_rt && t->gva==srcva && (!src || t->last_used>src->last_used)) src=t;
+  if(!src || !src->id) return;
+  GLint rfb=0, dfb=0; glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&rfb); glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&dfb);
+  static GLuint fb[2]; if(!fb[0]) glGenFramebuffers(2,fb);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER,fb[0]); glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,src->id,0); glReadBuffer(GL_COLOR_ATTACHMENT0);
+  int n=0;
+  for(int k=0;k<TEXH;k++) for(Tex* t=texh[k];t;t=t->next){
+    if(!t->is_rt || !t->id || t->gva!=dstva || (t->fkey&0x10000)) continue;
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER,fb[1]); glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,t->id,0); glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    u32 dw=TW(t), dh=TH(t);
+    glBlitFramebuffer(0,0,(GLint)TW(src),(GLint)TH(src),0,0,(GLint)dw,(GLint)dh,GL_COLOR_BUFFER_BIT,GL_LINEAR);
+    t->gpu_written=1; t->last_used=g_frame; n++; }
+  glBindFramebuffer(GL_READ_FRAMEBUFFER,(GLuint)rfb); glBindFramebuffer(GL_DRAW_FRAMEBUFFER,(GLuint)dfb);
+  { static int nl; if(nl<3){ nl++; LOG("gpu: DLSS stand-in for compute %016llx: %llx %ux%u -> %llx (%d target(s))\n",(unsigned long long)key,
+      (unsigned long long)src->gva,src->w,src->h,(unsigned long long)dstva,n); } } }
+
 void gpu_gl_dispatch(GpuChannel* ch, const u32* q, u64 code){
   if(getenv("SWR_NO_COMPUTE")) return;
   extern void r3d_pending_flush(void); r3d_pending_flush();
@@ -4270,7 +4331,8 @@ void gpu_gl_dispatch(GpuChannel* ch, const u32* q, u64 code){
         else { p->prog=pr; static int said; if(said<sw2_cap(12)){ said++; LOG("compute %016llx ready: block %ux%ux%u, %d global buffers, %d textures\n",(unsigned long long)key,lx,ly,lz,p->si.ngbuf,p->si.ntex); } } } }
     if(src && getenv("SWR_DUMP_SHADERS")){ char pth[128]; snprintf(pth,sizeof pth,"shader_%016llx_cs.glsl",(unsigned long long)key); FILE* f=fopen(pth,"w"); if(f){ fputs(src,f); fclose(f); } }
     p->src=src; }   /* kept for F5 traces */
-  if(p->failed || !p->prog){ st_cs_fail++; trace_note("COMPUTE %016llx (not translated: %d, first %s)\n",(unsigned long long)key,p->si.unsupported,p->si.first_unsupported); return; }
+  if(p->failed || !p->prog){ st_cs_fail++; trace_note("COMPUTE %016llx (not translated: %d, first %s)\n",(unsigned long long)key,p->si.unsupported,p->si.first_unsupported);
+    if(ch->ampere) dlss_standin(key); return; }
   glUseProgram(p->prog); g_pipe_on=0;
   /* cbufs at binding 36+i (translator's 'other stages' range) */
   static GLuint ub[8]; for(int i=0;i<8;i++) if(p->si.cbuf_mask&(1u<<i)){

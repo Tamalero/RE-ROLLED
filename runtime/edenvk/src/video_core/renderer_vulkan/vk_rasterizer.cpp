@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include <atomic>
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -6,6 +8,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <string>
 #include <array>
 #include <memory>
 #include <mutex>
@@ -22,6 +25,7 @@
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/textures/texture.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -45,6 +49,19 @@
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 std::atomic<unsigned long long> swr_draws;   // SwitchRecomp: draw count for the log
+extern int swr_trace_on;   // (starfox) SWR_EVK_TRACE, defined in glue/edenvk_glue.cpp
+extern std::vector<std::array<u64, 4>> swr_last_gfx_images;
+static void SwrTraceTargets(char* b, size_t n, const Tegra::Engines::Maxwell3D& m) {
+    const auto& r = m.regs;
+    size_t l = 0;
+    for (u32 i = 0; i < r.rt_control.count && i < 8; ++i) {
+        const auto& rt = r.rt[r.rt_control.Map(i)];
+        if (l < n) l += std::snprintf(b + l, n - l, " rt%u=%llx %ux%u f%x", i, static_cast<unsigned long long>(rt.Address()), rt.width, rt.height, static_cast<u32>(rt.format));
+    }
+    if (r.zeta_enable && l < n) l += std::snprintf(b + l, n - l, " z=%llx f%x", static_cast<unsigned long long>(r.zeta.Address()), static_cast<u32>(r.zeta.format));
+    for (u32 s = 0; s < 6 && l < n; ++s) if (r.IsShaderConfigEnabled(s)) l += std::snprintf(b + l, n - l, " p%u=%x", s, r.pipelines[s].offset);
+}
+
 namespace Vulkan {
 
 using Maxwell = Tegra::Engines::Maxwell3D::Regs;
@@ -244,14 +261,137 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
     gpu_memory->FlushCaching();
 
     GraphicsPipeline* const pipeline{pipeline_cache.CurrentGraphicsPipeline()};
+    char swr_tb[640];
+    if (::swr_trace_on) SwrTraceTargets(swr_tb, sizeof swr_tb, *maxwell3d);
     if (!pipeline) {
+        if (::swr_trace_on) std::fprintf(stderr, "T draw %llu SKIPPED (no pipeline):%s\n", (unsigned long long)swr_draws.load(), swr_tb);
         return;
     }
+    {   // (starfox, debug) SWR_EVK_SKIP_RING_DRAWS=1: skip small indexed draws (<= 512 indices) whose index buffer sits
+        // just after vertex stream 0 (within 64 KB): Star Fox's per-frame effect geometry (enemy engines/weapons), to see
+        // whether they are what whites out the fleet scenes. =2: only those that also write the velocity target (rt1)
+        static const int skip_ring = [] { const char* e = std::getenv("SWR_EVK_SKIP_RING_DRAWS"); return e ? std::atoi(e) : 0; }();
+        if (skip_ring && is_indexed) {
+            const auto& rg = maxwell3d->regs;
+            const auto& ib = maxwell3d->draw_manager.draw_state.index_buffer;
+            const auto& v0 = rg.vertex_streams[0];
+            const GPUVAddr ia = ib.StartAddress(), va = v0.Address();
+            if (ib.count <= 512 && v0.IsEnabled() && ia > va && ia - va < 64 * 1024 && (skip_ring != 2 || rg.rt_control.count >= 2)) {
+                if (::swr_trace_on) std::fprintf(stderr, "T draw %llu SKIPPED (ring draw):%s\n", (unsigned long long)swr_draws.load(), swr_tb);
+                return;
+            }
+        }
+    }
     std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    {   // (starfox) SWR_EVK_FRESH_VB=1: re-read small vertex/index buffers (<= 256 KB) from guest memory on every draw.
+        // Star Fox's enemy engine/weapon effects draw from a per-frame CPU ring (each draw: its own vertex + index
+        // buffer side by side); stale data there = giant stretched triangles = the white fleet frames
+        static const bool fresh = std::getenv("SWR_EVK_FRESH_VB") != nullptr;
+        if (fresh) {
+            const auto& rg = maxwell3d->regs;
+            for (u32 v = 0; v < Maxwell::NumVertexArrays; ++v) {
+                const auto& vs = rg.vertex_streams[v];
+                if (!vs.IsEnabled()) continue;
+                const GPUVAddr a = vs.Address(), e = rg.vertex_stream_limits[v].Address();
+                if (e < a || e - a >= 256 * 1024) continue;
+                if (const auto c = gpu_memory->GpuToCpuAddress(a)) buffer_cache.WriteMemory(*c, e - a + 1);
+            }
+            {   // SWR_EVK_FRESH_VB=2: the bound constant buffers of every stage too
+                static const bool cb = std::atoi(std::getenv("SWR_EVK_FRESH_VB")) >= 2;
+                if (cb) for (const auto& st : maxwell3d->state.shader_stages) for (const auto& c : st.const_buffers) {
+                    if (!c.enabled || !c.size || c.size > 64 * 1024) continue;
+                    if (const auto cc = gpu_memory->GpuToCpuAddress(c.address)) buffer_cache.WriteMemory(*cc, c.size);
+                }
+            }
+            if (is_indexed) {
+                const auto& ib = maxwell3d->draw_manager.draw_state.index_buffer;
+                const u64 n = (u64{ib.first} + ib.count) * ib.FormatSizeInBytes();
+                if (n && n <= 256 * 1024) if (const auto c = gpu_memory->GpuToCpuAddress(ib.StartAddress())) buffer_cache.WriteMemory(*c, n);
+            }
+        }
+    }
     // update engine as channel may be different.
     pipeline->SetEngine(maxwell3d, gpu_memory);
-    if (!pipeline->Configure(is_indexed))
+    if (!pipeline->Configure(is_indexed)) {
+        if (::swr_trace_on) std::fprintf(stderr, "T draw %llu SKIPPED (configure failed):%s\n", (unsigned long long)swr_draws.load(), swr_tb);
         return;
+    }
+    {   // (starfox, debug) SWR_EVK_SKIP_TINYTEX=1: skip draws that bind a texture of 4x4 or smaller (not 1x1): which
+        // materials use Star Fox's 4x4 BC textures (Pepper's blocky gold trim?)
+        static const bool tiny = std::getenv("SWR_EVK_SKIP_TINYTEX") != nullptr;
+        if (tiny) for (const auto& t : ::swr_last_gfx_images) if (t[1] <= 4 && t[2] <= 4 && !(t[1] == 1 && t[2] == 1)) {
+            if (::swr_trace_on) std::fprintf(stderr, "T draw %llu SKIPPED (tiny texture):%s\n", (unsigned long long)swr_draws.load(), swr_tb);
+            return;
+        }
+    }
+    if (::swr_trace_on) {
+        std::fprintf(stderr, "T draw %llu:%s a2c%u ms%u tex", (unsigned long long)swr_draws.load(), swr_tb,
+                     (unsigned)maxwell3d->regs.anti_alias_alpha_control.alpha_to_coverage, (unsigned)maxwell3d->regs.anti_alias_samples_mode);
+        for (const auto& t : ::swr_last_gfx_images) {
+            // (starfox) nz=<non-zero bytes in the first 4 KB of the image's guest memory>: a streamed texture never loaded reads 0
+            static u8 b4k[4096]; u32 nz = 0;
+            {   // SWR_EVK_TRACE_FLUSH=1: download the image's first page from the GPU first, so nz shows the GPU copy
+                // (GPU-owned 3D images also need SWR_EVK_GPU_OWNED_WB=1)
+                static const bool tflush = std::getenv("SWR_EVK_TRACE_FLUSH") != nullptr;
+                if (tflush) if (const auto c = gpu_memory->GpuToCpuAddress(t[0])) FlushRegion(*c, sizeof b4k, VideoCommon::CacheType::All);
+            }
+            gpu_memory->ReadBlockUnsafe(t[0], b4k, sizeof b4k);
+            for (const u8 c : b4k) nz += c != 0;
+            std::fprintf(stderr, " %llx %llux%llu f%llu nz%u;", (unsigned long long)t[0], (unsigned long long)t[1], (unsigned long long)t[2], (unsigned long long)t[3], nz);
+        }
+        {   // (starfox) the draw itself: topology, index buffer, instancing and vertex streams (the fleet scenes' white-out
+            // is giant stretched triangles = wrong indices / instancing / vertex data)
+            const auto& ds = maxwell3d->draw_manager.draw_state;
+            const auto& rg = maxwell3d->regs;
+            std::fprintf(stderr, " | topo %u %s cnt %u first %u base %u inst %u+%u", static_cast<u32>(ds.topology), is_indexed ? "idx" : "arr",
+                         is_indexed ? ds.index_buffer.count : ds.vertex_buffer.count, is_indexed ? ds.index_buffer.first : ds.vertex_buffer.first,
+                         ds.base_index, ds.base_instance, ds.instance_count);
+            if (is_indexed) std::fprintf(stderr, " ib %llx f%u", (unsigned long long)ds.index_buffer.StartAddress(), static_cast<u32>(ds.index_buffer.format));
+            {   // fragment-stage constant buffers (index:address/size) and the first words of c9/c10 (light lists)
+                const auto& cbs = maxwell3d->state.shader_stages[4].const_buffers;
+                std::fprintf(stderr, " | fcb");
+                for (u32 k = 0; k < cbs.size(); ++k) {
+                    if (!cbs[k].enabled) continue;
+                    std::fprintf(stderr, " %u:%llx/%x", k, (unsigned long long)cbs[k].address, cbs[k].size);
+                    if ((k == 9 || k == 10) && cbs[k].size >= 16) {
+                        u32 w4[4]{}; gpu_memory->ReadBlockUnsafe(cbs[k].address, w4, sizeof w4);
+                        std::fprintf(stderr, "[%x %x %x %x]", w4[0], w4[1], w4[2], w4[3]);
+                    }
+                }
+                // (starfox) the merged-handle candidates of the lit material (texture word | sampler word in c2): what
+                // each combination points at through the TIC pool (address size format), to find the screen-space mask
+                if (cbs.size() > 9 && cbs[2].enabled && cbs[9].enabled && cbs[9].size > 0x100) {
+                    const GPUVAddr tic = maxwell3d->regs.tex_header.Address();
+                    auto word = [&](u32 off) { u32 v = 0; if (off + 4 <= cbs[2].size) gpu_memory->ReadBlockUnsafe(cbs[2].address + off, &v, 4); return v; };
+                    std::fprintf(stderr, " | hnd");
+                    for (const u32 to : {0x0u, 0x8u, 0x200u, 0x208u, 0x210u, 0x218u, 0x220u, 0x228u}) {
+                        const u32 h = word(to) | word(0x5c0);
+                        const u32 idx = h & 0xFFFFF;
+                        Tegra::Texture::TICEntry e{};
+                        gpu_memory->ReadBlockUnsafe(tic + static_cast<GPUVAddr>(idx) * sizeof(e), &e, sizeof(e));
+                        std::fprintf(stderr, " %x:%x->%llx %ux%ux%u t%u f%u sw%u%u%u%u", to, idx, (unsigned long long)e.Address(), e.Width(), e.Height(), e.Depth(), static_cast<u32>(e.texture_type.Value()), static_cast<u32>(e.format.Value()),
+                                     static_cast<u32>(e.x_source.Value()), static_cast<u32>(e.y_source.Value()), static_cast<u32>(e.z_source.Value()), static_cast<u32>(e.w_source.Value()));
+                    }
+                }
+            }
+            {   // (starfox) vertex attribute formats: attr:stream/offset/size-code/type (raw word) — UV precision check
+                std::fprintf(stderr, " | va");
+                for (u32 i = 0; i < 32; ++i) {
+                    const auto& va = rg.vertex_attrib_format[i];
+                    if (va.constant || (va.hex & 0x07FFFFFF) == 0) continue;
+                    std::fprintf(stderr, " %u:%u/%u/%x/%u", i, va.buffer.Value(), va.offset.Value(), static_cast<u32>(va.size.Value()), static_cast<u32>(va.type.Value()));
+                }
+            }
+            for (u32 v = 0; v < 8; ++v) {
+                const auto& vs = rg.vertex_streams[v];
+                if (!vs.IsEnabled()) continue;
+                std::fprintf(stderr, " vs%u=%llx/%u%s", v, (unsigned long long)vs.Address(), vs.stride.Value(),
+                             rg.vertex_stream_instances.IsInstancingEnabled(v) ? (std::string("/i") + std::to_string(vs.frequency)).c_str() : "");
+            }
+        }
+        std::fprintf(stderr, "\n");
+        ::swr_last_gfx_images.clear();
+    }
 
     UpdateDynamicStates();
 
@@ -401,6 +541,7 @@ void RasterizerVulkan::DrawTexture() {
 }
 
 void RasterizerVulkan::Clear(u32 layer_count) {
+    if (::swr_trace_on) { char b[640]; SwrTraceTargets(b, sizeof b, *maxwell3d); std::fprintf(stderr, "T clear:%s mask %x\n", b, maxwell3d->regs.clear_surface.raw); }
     FlushWork();
     gpu_memory->FlushCaching();
 
@@ -931,11 +1072,19 @@ bool RasterizerVulkan::HasDrawTransformFeedback() {
     return device.IsTransformFeedbackDrawSupported();
 }
 
+bool RasterizerVulkan::SwrBlitByAddress(u64 src_addr, u64 dst_addr) {
+    std::scoped_lock lock{texture_cache.mutex};
+    return texture_cache.SwrBlitByAddress(src_addr, dst_addr);
+}
+
 bool RasterizerVulkan::AccelerateSurfaceCopy(const Tegra::Engines::Fermi2D::Surface& src,
                                              const Tegra::Engines::Fermi2D::Surface& dst,
                                              const Tegra::Engines::Fermi2D::Config& copy_config) {
     std::scoped_lock lock{texture_cache.mutex};
-    return texture_cache.BlitImage(dst, src, copy_config);
+    const bool ok = texture_cache.BlitImage(dst, src, copy_config);
+    if (::swr_trace_on) std::fprintf(stderr, "T 2d blit %llx %ux%u f%x -> %llx %ux%u f%x: %s\n", (unsigned long long)src.Address(), src.width, src.height, static_cast<u32>(src.format),
+                                     (unsigned long long)dst.Address(), dst.width, dst.height, static_cast<u32>(dst.format), ok ? "done" : "NOT DONE");
+    return ok;
 }
 
 Tegra::Engines::AccelerateDMAInterface& RasterizerVulkan::AccessAccelerateDMA() {
@@ -1056,6 +1205,16 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
     } else {
         if (offset % BytesPerBlock(image->info.format)) {
             return false;
+        }
+        if (std::getenv("SWR_EVK_DMA_LOG")) {   // (starfox, debug) image -> buffer DMA copies Eden writes back to guest memory
+            static int said = 0;
+            if (said < 60) { ++said; std::fprintf(stderr, "edenvk: dma image->buffer: buffer gpu %llx pitch %x width %x height %x (%x bytes), copy %ux%u, "
+                "image gpu %llx %ux%ux%u fmt %u, buffer_offset %llx row_length %u image_height %u offset %d,%d,%d extent %ux%ux%u\n",
+                (unsigned long long)buffer_operand.address, buffer_operand.pitch, buffer_operand.width, buffer_operand.height, buffer_size,
+                copy_info.length_x, copy_info.length_y, (unsigned long long)image->gpu_addr, image->info.size.width, image->info.size.height,
+                image->info.size.depth, (unsigned)image->info.format, (unsigned long long)copy.buffer_offset, copy.buffer_row_length,
+                copy.buffer_image_height, copy.image_offset.x, copy.image_offset.y, copy.image_offset.z, copy.image_extent.width,
+                copy.image_extent.height, copy.image_extent.depth); }
         }
         texture_cache.DownloadImageIntoBuffer(image, buffer->Handle(), offset, copy_span,
                                               buffer_operand.address, buffer_size);
@@ -1689,7 +1848,8 @@ void RasterizerVulkan::UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Re
         return;
     }
     GraphicsPipeline* const pipeline = pipeline_cache.CurrentGraphicsPipeline();
-    const bool enable = pipeline != nullptr && pipeline->SupportsAlphaToCoverage() &&
+    static const bool swr_no_a2c = std::getenv("SWR_EVK_NO_A2C") != nullptr;   // (starfox, debug)
+    const bool enable = !swr_no_a2c && pipeline != nullptr && pipeline->SupportsAlphaToCoverage() &&
                         regs.anti_alias_alpha_control.alpha_to_coverage != 0;
     scheduler.Record([enable](vk::CommandBuffer cmdbuf) {
         cmdbuf.SetAlphaToCoverageEnableEXT(enable ? VK_TRUE : VK_FALSE);
@@ -1919,6 +2079,15 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
         const u32 binding{attribute.buffer};
         if (attribute.constant || binding >= max_bindings) {
             continue;
+        }
+        if (attribute.type == Maxwell::VertexAttribute::Type::UnusedEnumDoNotUseBecauseItWillGoAway) {
+            // (starfox) type 0 went to Vulkan as VK_FORMAT_UNDEFINED (the shader side treats it as Disabled). Star Fox's
+            // enemy engine/weapon particles hit this in the fleet scenes and their quads blew up to screen size (white).
+            // Left out like a constant attribute. SWR_EVK_ATTR0_KEEP=1 = old behaviour
+            static const bool keep = std::getenv("SWR_EVK_ATTR0_KEEP") != nullptr;
+            static int said = 0;
+            if (said < 24) { ++said; std::fprintf(stderr, "edenvk: vertex attribute %u has type 0 (dynamic input, reg %08x)%s\n", index, attribute.hex, keep ? "" : ": left out"); }
+            if (!keep) continue;
         }
         attributes.push_back({
             .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,

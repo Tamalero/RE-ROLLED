@@ -424,6 +424,8 @@ static void evk_3d(GpuChannel* ch, u32 m, u32 v, int last){
   edenvk_method(ch->id,0,m,v,last); }
 
 static void ampere_method(GpuChannel* ch, u32 m, u32 v){
+  /* (starfox) SWR_PROG_LOG=1: the raw program-address methods the game writes (region 0x582/0x583, per stage 0x800-0x80F) */
+  if(getenv("SWR_PROG_LOG") && (m==0x582 || m==0x583 || (m>=0x800 && m<0x860))){ static int nl; if(nl<200){ nl++; LOG("prog: m %03x = %08x (stage %d reg %d)\n",m,v,m>=0x800? (int)((m-0x800)>>4) : -1,m>=0x800? (int)(m&15) : -1); } }
   if(m>=0x800 && m<0x860 && ((m&15)==5 || (m&15)==6)){ u32 s=(m-0x800)>>4; u64 a=((u64)(R3(0x805+16*s)&0xFF)<<32)|R3(0x806+16*s);
     if(a>>32!=R3(0x582)){ static int said; if(said<4 && R3(0x801+16*s)){ said++; LOG("gpu: Ampere shader stage %u at %llx (other stages share %x)\n",s,(unsigned long long)a,R3(0x582)); } }
     R3(0x582)=(u32)(a>>32); R3(0x583)=0; R3(0x801+16*s)=(u32)a; return; }
@@ -566,6 +568,7 @@ static void qmd_exec(GpuChannel* ch, u64 qmd, int depth){
           LOG("gpu: Ampere compute dispatch (QMD at %llx saved in %s)\n",(unsigned long long)qmd,fp); }
         /* QMD 3.0 (clc7c0qmd.h) -> the 2.x words gpu_gl_dispatch reads: program address in 48/49 (absolute), grid z in 14,
            constant buffers at 32+2i/33+2i with the size in 16 byte units at bit 19 */
+        if(((q[18]>>4)&0xF)!=3 && getenv("SWR_EVK_CS_LOG")){ static int nv; if(nv<20){ nv++; LOG("gpu: Ampere QMD version %u at %llx not dispatched (only version 3 is)\n",(q[18]>>4)&0xF,(unsigned long long)qmd); } }
         if((g_gl || g_edenvk_on) && ((q[18]>>4)&0xF)==3 && !getenv_cached_nocs3()){ u32 q2[64]; memcpy(q2,q,256);
           q2[8]=q[48]; q2[13]=(q[13]&0xFFFF)|((q[14]&0xFFFF)<<16);
           for(int i=0;i<8;i++){ u32 hi=q[33+2*i], sz=((hi>>19)&0x1FFF)<<4; q2[29+2*i]=q[32+2*i]; q2[30+2*i]=(hi&0xFF)|(sz<<15); }

@@ -132,11 +132,19 @@ static u32 ioctl_as(u32 cmd, u8* d, u32 n, u8* extra, u32 nextra){
     case 0x01: return 0;
     case 0x02: { u32 pages, psz, flags; u64 off; memcpy(&pages,d,4); memcpy(&psz,d+4,4); memcpy(&flags,d+8,4); memcpy(&off,d+16,8);
       u64 size=(u64)pages*psz; u64 a= (flags&1)? off : va_alloc(size,off>psz? off : psz); memcpy(d+16,&a,8);
+      { static int lg=-1; if(lg<0) lg= getenv("SWR_AS_MAP_LOG")!=NULL; if(lg) LOG("as alloc_space %llx size %llx flags %x\n",(unsigned long long)a,(unsigned long long)size,flags); }
       LOGV("as alloc_space %llx size %llx\n",(unsigned long long)a,(unsigned long long)size); return 0; }
-    case 0x03: { u64 off; u32 pages, psz; memcpy(&off,d,8); memcpy(&pages,d+8,4); memcpy(&psz,d+12,4); gmmu_unmap(off,(u64)pages*psz); return 0; }
-    case 0x05: { u64 off; memcpy(&off,d,8); for(int i=0;i<ngmaps;i++) if(gmaps[i].gva==off){ gmmu_unmap(off,gmaps[i].size); gmaps[i]=gmaps[--ngmaps]; break; } return 0; }
+    case 0x03: { u64 off; u32 pages, psz; memcpy(&off,d,8); memcpy(&pages,d+8,4); memcpy(&psz,d+12,4);
+      { static int lg=-1; if(lg<0) lg= getenv("SWR_AS_MAP_LOG")!=NULL; if(lg) LOG("as free_space %llx pages %x psz %x\n",(unsigned long long)off,pages,psz); }
+      gmmu_unmap(off,(u64)pages*psz); return 0; }
+    case 0x05: { u64 off; memcpy(&off,d,8);
+      { static int lg=-1; if(lg<0) lg= getenv("SWR_AS_MAP_LOG")!=NULL; if(lg){ int f=0; for(int i=0;i<ngmaps;i++) if(gmaps[i].gva==off) f=1; LOG("as unmap %llx %s\n",(unsigned long long)off,f? "found" : "NOT TRACKED"); } }
+      for(int i=0;i<ngmaps;i++) if(gmaps[i].gva==off){ gmmu_unmap(off,gmaps[i].size); gmaps[i]=gmaps[--ngmaps]; break; } return 0; }
     case 0x06: { u32 flags, kind, h, psz; i64 boff; u64 msize, off; memcpy(&flags,d,4); memcpy(&kind,d+4,4); memcpy(&h,d+8,4); memcpy(&psz,d+12,4);
       memcpy(&boff,d+16,8); memcpy(&msize,d+24,8); memcpy(&off,d+32,8);
+      { static int lg=-1; if(lg<0) lg= getenv("SWR_AS_MAP_LOG")!=NULL;   /* (starfox) every map_buffer_ex: sparse texture tiles? */
+        if(lg) LOG("as mapex flags %x kind %x h %u psz %x boff %llx msize %llx off %llx cpu %llx\n",flags,kind,h,psz,(unsigned long long)boff,(unsigned long long)msize,(unsigned long long)off,
+                   (unsigned long long)(h<NVH_N? nvh[h].addr : 0)); }
       if((flags&0x100) && h==0) return 0;   /* just updates kind on an existing map */
       if(h>=NVH_N || !nvh[h].alive){ WARN("as map: invalid nvmap handle %u flags=%x kind=%x psz=%x boff=%llx msize=%llx off=%llx n=%u\n",h,flags,kind,psz,(unsigned long long)boff,(unsigned long long)msize,(unsigned long long)off,n); return 1; }
       if(flags&0x100){ /* modify: remap inside an existing mapping */
@@ -157,7 +165,14 @@ static u32 ioctl_as(u32 cmd, u8* d, u32 n, u8* extra, u32 nextra){
       memcpy(rg,&o0,8); memcpy(rg+8,&ps0,4); memset(rg+12,0,4); memcpy(rg+16,&np0,8);
       memcpy(rg+24,&o1,8); memcpy(rg+32,&ps1,4); memset(rg+36,0,4); memcpy(rg+40,&np1,8); (void)r;
       if(extra && nextra) memcpy(extra,rg,nextra<48? nextra : 48); return 0; }
-    case 0x0B: memset(d,0,n<16? n : 16); return 0;   /* GET_SYNC_RO_MAP: no read-only syncpoint map */
+    case 0x0B: memset(d,0,n<16? n : 16);   /* GET_SYNC_RO_MAP {u64 base_gpuva, u32 sync_size, u32 num_syncpoints} */
+      /* (starfox) "no map" (zeros) leaves NvRm's shim base at -1, and Star Fox's NVN asserts on
+         NvRmGpuAddressSpaceGetSyncpointShimRoAddress -> 4 while creating its renderer. A map below the 64 MB that
+         GET_VA_REGIONS gives NVN, so it never meets the game's own allocations: 192 syncpoints of 4 KB at 16 MB.
+         Nothing backs it yet (a GPU read there finds no memory). SWR_NO_SYNC_RO_MAP=1: the old answer */
+      if(!getenv("SWR_NO_SYNC_RO_MAP") && n>=16){ u64 base=0x01000000; u32 sz=0x1000, num=192; memcpy(d,&base,8); memcpy(d+8,&sz,4); memcpy(d+12,&num,4);
+        static int said; if(!said++) LOG("nvdrv: read-only syncpoint map at gpu %llx (%u x %x)\n",(unsigned long long)base,num,sz); }
+      return 0;
     case 0x09: { /* ALLOC_AS_EX: {u32 flags, i32 as_fd, u32 big_page_size, u32 pad, u64 va_start, va_end, va_split}
                     big_page_size 0 means 128K (yuzu DEFAULT_BIG_PAGE_SIZE). REMAP uses big page units */
       u32 bps; memcpy(&bps,d+8,4); if(!bps) bps=0x20000;
@@ -332,6 +347,7 @@ u32 nv_native_handle(u64 addr, u64 size){   /* an nvmap handle over guest memory
   pm_unlock(&g_nvlock); return h; }
 int nv_native_bind(u32 h, u64 addr){ if(!h || h>=NVH_N || !nvh[h].alive) return -1; nvh[h].addr=addr; return 0; }
 void nv_native_free(u32 h){ if(h && h<NVH_N) nvh[h].alive=0; }
+u64 nv_native_addr(u32 h){ return h && h<NVH_N? nvh[h].addr : 0; }
 int nv_native_alive(u32 h){ return h && h<NVH_N && nvh[h].alive; }
 int nv_native_map(u64 gva, u32 h, u64 off, u64 size){
   if(!nv_native_alive(h) || !nvh[h].addr) return -1;

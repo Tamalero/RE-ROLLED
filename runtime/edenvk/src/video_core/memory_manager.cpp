@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "common/alignment.h"
+extern "C" void swr_heaptrace(void*, int, unsigned long long, unsigned long long, unsigned long long, unsigned long long, unsigned long long, unsigned long long);   // (starfox debug) runtime kernel.c
 #include "common/assert.h"
 #include "common/logging.h"
 #include "core/core.h"
@@ -393,6 +394,10 @@ void MemoryManager::ReadBlockUnsafe(GPUVAddr gpu_src_addr, void* dest_buffer, co
 }
 
 void MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, [[maybe_unused]] VideoCommon::CacheType which, bool unsafe) {
+    if (size >= 0x100) {   // (starfox, debug) SWR_HEAPTRACE: GPU-side writes to guest memory (downloads, DMA, inline uploads)
+        const auto c = GpuToCpuAddress(gpu_dest_addr);
+        swr_heaptrace(nullptr, unsafe ? 'U' : 'W', gpu_dest_addr, c ? *c : 0, size, 0, 0, 0);
+    }
     auto just_advance = [&]([[maybe_unused]] std::size_t page_index, [[maybe_unused]] std::size_t offset, std::size_t copy_amount) {
         src_buffer = static_cast<const u8*>(src_buffer) + copy_amount;
     };

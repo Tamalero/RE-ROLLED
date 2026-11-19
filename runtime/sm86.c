@@ -92,6 +92,38 @@ static void bc(Lw* L, const W128* w, u32 form, int uni, Op* b, Op* c){
    set by the caller; Switch 2 geometry and tessellation programs use the stage buffer and OUT differently */
 int g_sm86_stage;
 static void mov32i(Lw* L, u32 d, u32 v){ put(L,P("000000010000----")|FLD(0xF,12)|FLD(v,20)|d); }
+/* (starfox) Ampere float .FTZ (bit 80) -> Maxwell FmzMode 1 (FMZ, bit 76, stays 2). It was dropped, so Eden saw no
+   FTZ anywhere and compiled every shader with denormals preserved where the GPU flushes them (agent read of
+   Eglantine's lower_to_maxwell, 11-17). SWR_SM86_NO_FTZ=1 = the old lowering */
+/* (starfox) the sparse-residency predicate of texture fetches: Ampere bits 81-83 (7 = none), Maxwell bits 51-53 on TEX,
+   TLD, TLD4 and TXD (bound and bindless). It was left 0 = P0: Eden then wrote "not resident" into P0 after EVERY fetch,
+   clobbering whatever the shader kept in P0 (loop and branch conditions) — and it made every fetch look like a sparse
+   residency check (the 11-16 "Star Fox samples sparse textures" finding was this). SWR_SM86_SPARSE_P0=1 = the old P0 */
+static u32 g_shash; static int g_patch_old; static u32 g_cur_i, g_cur_end, g_trace_h;   /* FNV-1a of the first 512 code bytes after the header: picks shaders for SWR_SM86_SPARSE_SEL */
+/* (starfox) Maxwell's bindless TEX (TEX_b, 0xdea) keeps AOFFI at 36 and the LOD mode at 37-39; 54-63 are its opcode. They
+   were put at the bound TEX's 54/55-57, so TEX_b.LB/LL decoded as TLD4S (a one-channel gather) and AOFFI as TLD4_b, and
+   LZ was lost (implicit LOD). Every uniform-register texture handle in Star Fox goes through TEX_b. With the sparse
+   predicate fixed (bits 51-53 = 7) the bogus TLD4S also threw "Unaligned source register" -> no pipeline -> black lit
+   objects. SWR_SM86_TEXB_OLD=1 = the old encoding */
+static u64 texb_lod(int bl, int aoffi, u32 lodm){ static int old=-1; if(old<0) old= getenv("SWR_SM86_TEXB_OLD")!=NULL;
+  if(bl && !old) return FLD(aoffi,36)|FLD(lodm,37);
+  return FLD(aoffi,54)|FLD(lodm,55); }
+static u64 sparse_pd(const W128* w){ static int old=-1; static u32 smask, sval;
+  /* default ON since 11-18. The black lit objects it caused on 11-17 were the TEX_b encoding bug (texb_lod above), which
+     the old P0 hid. SWR_SM86_SPARSE_P0=1 forces the old P0; SEL / LIST select shaders that get the fix */
+  if(old<0){ const char* e=getenv("SWR_SM86_SPARSE_SEL"); if(e) sscanf(e,"%x:%x",&smask,&sval);
+    old= getenv("SWR_SM86_SPARSE_P0")!=NULL; (void)e; }   /* default ON since 11-18 (TEX_b fixed) */
+  /* SWR_SM86_SPARSE_SEL=mask:value (hex): the fix only for shaders whose hash & mask == value (bisecting) */
+  /* SWR_SM86_SPARSE_LIST=+h,h,... (the fix only for those hashes) or -h,h,... (for all but those) */
+  static int lmode=-1; static u32 lh[128]; static int ln;
+  if(lmode<0){ lmode=0; const char* e=getenv("SWR_SM86_SPARSE_LIST"); if(e && (*e=='+'||*e=='-')){ lmode= *e=='+'? 1 : 2; e++;
+      while(*e && ln<128){ char* q; lh[ln++]=(u32)strtoul(e,&q,16); if(q==e) break; e=q; if(*e==',') e++; } } }
+  if(lmode){ int in=0; for(int k=0;k<ln;k++) if(lh[k]==g_shash) in=1; if((lmode==1)!=in) return 0; }
+  if(g_trace_h && g_shash==g_trace_h) fprintf(stderr,"sm86 sparse %08x @%x/%x pd %u%s\n",g_shash,g_cur_i*16,g_cur_end*16,(unsigned)((w->hi>>17)&7),(old||g_patch_old)?" old":"");
+  if(old || g_patch_old || (smask && (g_shash&smask)!=sval)) return 0;
+  return ((u64)((w->hi>>17)&7))<<51; }
+static u32 fz_mode(const W128* w){ static int off=-1; if(off<0) off= getenv("SWR_SM86_NO_FTZ")!=NULL;
+  return (u32)((w->hi>>12)&1)? 2u : (!off && ((w->hi>>16)&1))? 1u : 0u; }
 static void movr(Lw* L, u32 d, u32 s){ put(L,P("0101110010011---")|FLD(0xF,39)|FLD(s,20)|d); }
 static void movc(Lw* L, u32 d, u32 idx, u32 off){ put(L,P("0100110010011---")|FLD(0xF,39)|FLD(idx,34)|FLD(off>>2,20)|d); }
 /* an operand into a register (scratch if needed) */
@@ -216,21 +248,22 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
     case 0x021: { /* FADD */
       b=slot32(L,w,form); u32 sat=F(w,77,1);
       if(b.k==K_I && sat) toreg(L,&b,S1);   /* FADD32I has no .SAT */
-      if(b.k==K_I){ put(L,P("000010----------")|FLD(b.v,20)|FLD(a.v,8)|d|FLD(a.neg,56)|FLD(a.abs,54)); return; }
+      u32 ftz= fz_mode(w)!=0;
+      if(b.k==K_I){ put(L,P("000010----------")|FLD(b.v,20)|FLD(a.v,8)|d|FLD(a.neg,56)|FLD(a.abs,54)|FLD(ftz,55)); return; }
       u64 bb; int f=mb(L,&b,1,&bb,S1); static const char* pt[3]={"0101110001011---","0100110001011---","0011100-01011---"};
-      put(L,P(pt[f])|bb|FLD(a.v,8)|d|FLD(a.neg,48)|FLD(a.abs,46)|FLD(b.neg,45)|FLD(b.abs,49)|FLD(sat,50)); return; }
+      put(L,P(pt[f])|bb|FLD(a.v,8)|d|FLD(a.neg,48)|FLD(a.abs,46)|FLD(b.neg,45)|FLD(b.abs,49)|FLD(sat,50)|FLD(ftz,44)); return; }
     case 0x020: { /* FMUL */
       b=slot32(L,w,form); u32 sat=F(w,77,1), pdiv=F(w,84,3);
       static const u8 scale[8]={0,3,2,1,0,6,5,4};   /* Ampere D8..M8 -> Maxwell's scale order */
       if(a.abs){ fmod_fix(L,&a,SA); } if(b.abs){ fmod_fix(L,&b,SB); }
       int ng=a.neg^b.neg;
       /* FMUL32I has no scale field, a scaled immediate goes through a register */
-      if(b.k==K_I && pdiv==4){ u32 v=b.v^(ng? 0x80000000u : 0); put(L,P("00011110--------")|FLD(v,20)|FLD(a.v,8)|d|FLD(sat,55)); return; }
+      if(b.k==K_I && pdiv==4){ u32 v=b.v^(ng? 0x80000000u : 0); put(L,P("00011110--------")|FLD(v,20)|FLD(a.v,8)|d|FLD(sat,55)|FLD(fz_mode(w),53)); return; }   /* (starfox) FMZ/FTZ kept (bit 53), they were dropped here */
       if(b.k==K_I) toreg(L,&b,S1);
       u64 bb; int f=mb(L,&b,1,&bb,S1); static const char* pt[3]={"0101110001101---","0100110001101---","0011100-01101---"};
-      put(L,P(pt[f])|bb|FLD(a.v,8)|d|FLD(ng,48)|FLD(sat,50)|FLD(scale[pdiv],41)|FLD(F(w,76,1)? 2 : 0,44)); return; }
+      put(L,P(pt[f])|bb|FLD(a.v,8)|d|FLD(ng,48)|FLD(sat,50)|FLD(scale[pdiv],41)|FLD(fz_mode(w),44)); return; }
     case 0x023: { /* FFMA */
-      bc(L,w,form,0,&b,&c); u32 sat=F(w,77,1); u64 fmz=FLD(F(w,76,1)? 2 : 0,53);
+      bc(L,w,form,0,&b,&c); u32 sat=F(w,77,1); u64 fmz=FLD(fz_mode(w),53);
       if(a.abs) fmod_fix(L,&a,SA);
       if(b.abs) fmod_fix(L,&b,SB);
       if(c.abs) fmod_fix(L,&c,S2);
@@ -257,13 +290,18 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
     case 0x016: { /* PRMT (index mode) */
       if(F(w,72,3)){ untr(L,i,op12); return; }
       bc(L,w,form,uni,&b,&c); if(c.k!=K_R) toreg(L,&c,S2);
+      /* (starfox) the immediate form stays: Eden's PRMT (edenvk byte_permute.cpp) turns a constant selector into
+         masks/shifts/ORs that its bindless texture tracker can follow (through a register it couldn't) */
       u64 bb; int f=mb(L,&b,0,&bb,S1); static const char* pt[3]={"010110111100----","010010111100----","0011011-1100----"};
       put(L,P(pt[f])|bb|FLD(c.v,39)|FLD(a.v,8)|d); return; }
     case 0x011: { /* LEA / LEA.HI (the carry of .X is dropped) */
       bc(L,w,form,uni,&b,&c); u32 sh=F(w,75,5); int hi=F(w,80,1);
       if(hi){ if(c.k!=K_R) toreg(L,&c,S2); if(b.k!=K_R && b.k!=K_C) toreg(L,&b,S1);
-        if(b.k==K_C) put(L,P("000110----------")|FLD(b.idx,34)|FLD((b.off>>2)&0x3FFF,20)|FLD(c.v,39)|FLD(a.v,8)|d|FLD(sh,51)|FLD(F(w,72,1),56));
-        else put(L,P("0101101111011---")|FLD(b.v,20)|FLD(c.v,39)|FLD(a.v,8)|d|FLD(sh,28)|FLD(F(w,72,1),37));
+        /* (starfox) bits 48-50 = PT (7), as in the LEA below: left at 0 they named P0 as a carry predicate and Eden's
+           translator refused the program ("LEA.HI Pred is not implemented"), so every pipeline using it was dropped:
+           ~45 programs, most of Star Fox's cockpit cutscene draws */
+        if(b.k==K_C) put(L,P("000110----------")|FLD(b.idx,34)|FLD((b.off>>2)&0x3FFF,20)|FLD(c.v,39)|FLD(a.v,8)|d|FLD(sh,51)|FLD(F(w,72,1),56)|FLD(7,48));
+        else put(L,P("0101101111011---")|FLD(b.v,20)|FLD(c.v,39)|FLD(a.v,8)|d|FLD(sh,28)|FLD(F(w,72,1),37)|FLD(7,48));
         return; }
       if(b.neg && b.k!=K_I){ /* LEA Rd, Ra, -Rb (bit 63): Maxwell's LEA can't negate Rb, ISCADD can (bit 48). MKW's
                                 alpha dither computes a*255 as (a << 8) - a and cut the wrong pixels with the sign lost */
@@ -307,6 +345,17 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
       u32 rb=gr(L,F(w,32,8));
       put(L,P("0101110100010---")|FLD(a.v,8)|FLD(rb,20)|d|FLD(F(w,74,2),47)|FLD(F(w,60,2),28)|
           FLD(F(w,72,1),43)|FLD(F(w,73,1),44)|FLD(F(w,63,1),31)|FLD(F(w,62,1),30)|FLD(F(w,77,1),32)|FLD(F(w,78,1),49)); return; }
+    case 0x034: { /* (starfox) HSETP2, register form (nvdisasm bit-mapped): b swizzle 60-61, |b| 62, -b 63, bop 69-70,
+                     H_AND 71, -a 72, |a| 73, a swizzle 74-75, compare 76-79 (Maxwell's codes), FTZ 80, Pd 81-83, Pd2 84-86,
+                     combine 87-89 (+90 negate). It was untranslated, so its predicate was never written and the lit-material
+                     FS read a stale P0 (Star Fox's lit objects went black once the TEX sparse predicate stopped clobbering it).
+                     SWR_SM86_HSETP2_OLD=1 = untranslated as before */
+      static int ho=-1; if(ho<0) ho= getenv("SWR_SM86_HSETP2_OLD")!=NULL;
+      if(form!=1 || uni || ho){ untr(L,i,op12); return; }
+      u32 rb=gr(L,F(w,32,8));
+      put(L,P("0101110100100---")|FLD(a.v,8)|FLD(rb,20)|FLD(F(w,81,3),3)|FLD(F(w,84,3),0)|FLD(F(w,87,3),39)|FLD(F(w,90,1),42)|
+          FLD(F(w,69,2),45)|FLD(F(w,71,1),49)|FLD(F(w,72,1),43)|FLD(F(w,73,1),44)|FLD(F(w,74,2),47)|FLD(F(w,76,4),35)|
+          FLD(F(w,80,1),6)|FLD(F(w,60,2),28)|FLD(F(w,62,1),30)|FLD(F(w,63,1),31)); return; }
     case 0x031: case 0x035: { /* HFMA2 used as a move: HFMA2.MMA Rd, -RZ, RZ, imm */
       bc(L,w,form,0,&b,&c);
       if(a.v==RZ && b.k==K_R && b.v==RZ){ if(c.k==K_I) mov32i(L,d,c.v); else if(c.k==K_C) movc(L,d,c.idx,c.off); else movr(L,d,c.v); return; }
@@ -342,6 +391,11 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
     if(pg!=7 || pn){ untr(L,i,op12); return; } L->guard=FLD(up,16)|FLD(F(w,27,1),19); op12=0x947; }
     /* fall through */
   case 0x944: case 0x947: case 0x945: { /* CALL (MKW only calls blocks that never return: a jump), BRA, BSSY */
+    /* (starfox) BSSY/BSYNC as SSY/SYNC broke Eden's flow stack: BREAK is a NOP, so a BRA out of a BSSY region left its
+       token behind, an outer BSYNC popped the wrong one ("Token could not be found", draws dropped), and SYNC jumps to
+       the BSSY target where BSYNC falls through. Now both are NOPs and the flow comes from the BRAs (Eglantine's
+       lower_to_maxwell does the same). SWR_SM86_BSSY_SSY=1 = the old SSY/SYNC lowering */
+    { static int old=-1; if(old<0) old= getenv("SWR_SM86_BSSY_SSY")!=NULL; if(op12==0x945 && !old){ put(L,P("0101000010110---")); return; } }
     /* BRA's offset low bits: 1 .U, 2 .DIV (taken when the warp has diverged), 3 .CONV (when the active threads are the
        mask in bit 91's uniform register). they guard warp synchronous fast paths; threads run converged here, so
        .DIV is never taken and .CONV always is (as Lichii does) */
@@ -373,7 +427,8 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
     if(t<0 || pg!=7){ untr(L,i,op12); return; }
     if(L->nfx==L->cfx){ L->cfx=L->cfx? L->cfx*2 : 64; L->fx=realloc(L->fx,L->cfx*sizeof *L->fx); }
     L->fx[L->nfx].at=L->n; L->fx[L->nfx].tgt=(u32)t; L->fx[L->nfx].kind=0; L->nfx++; put(L,P("111000100100----")|0xF); return; }
-  case 0x941: put(L,P("1111000011111---")|0xF); return;                                         /* BSYNC -> SYNC */
+  case 0x941: { static int old=-1; if(old<0) old= getenv("SWR_SM86_BSSY_SSY")!=NULL;                  /* BSYNC: NOP (see BSSY) */
+    if(old) put(L,P("1111000011111---")|0xF); else put(L,P("0101000010110---")); return; }
   case 0x804: { /* R2P PR, Ra, immediate mask, byte select (bits 76-77): predicates from register bits (UI vertex shaders
                    of Mario Kart World pick their texcoord path this way) */
     u32 mask=F(w,32,32); if(F(w,16,8) || mask>0x7F){ untr(L,i,op12); return; }
@@ -381,7 +436,20 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
   case 0x98e: case 0x3a8: case 0x9a8: { /* RED / ATOMG: global atomics (types 0 u32, 1 s32, 3 f32 go through; ops ADD MIN MAX INC DEC AND OR XOR as Maxwell) */
     u32 addr=gr(L,F(w,24,8)), data=gr(L,F(w,32,8)), ty=F(w,73,3), aop=F(w,87,4); i32 off=(i32)(F(w,40,24)<<8)>>8;
     if(aop>7 || (ty!=0 && ty!=1 && ty!=3) || off<-(1<<19) || off>=(1<<19)){ untr(L,i,op12); return; }
-    if(op12==0x9a8 && F(w,91,1) && (F(w,64,6)&63)!=63){ put(L,P("0101110000010---")|FLD(addr,8)|FLD(ur(F(w,64,6)),20)|S2); addr=S2; }
+    /* (starfox) address bits checked with nvdisasm -b SM86 (RED/ATOMG): UR at 64-69, bit 71 = the UR is a memory
+       descriptor (1) / a 64-bit base added to Ra (0), bit 91 = Ra.64. Was: a 32-bit add of UR's low word on ATOMG when
+       bit 91 was set (the wrong bit), so global atomics lost their high address word like LDG did. Now the 64-bit sum
+       goes into SB:S1 (UR first for Eden's tracker). SWR_SM86_LDG_OLD=1 = the old lowering */
+    { static int old=-1; if(old<0) old= getenv("SWR_SM86_LDG_OLD")!=NULL;
+      if(old){ if(op12==0x9a8 && F(w,91,1) && (F(w,64,6)&63)!=63){ put(L,P("0101110000010---")|FLD(addr,8)|FLD(ur(F(w,64,6)),20)|S2); addr=S2; } }
+      else if(op12!=0x3a8){
+        u32 ua=F(w,64,6); int a64=F(w,91,1), desc=F(w,71,1);
+        if(ua!=63 && !desc){
+          put(L,P("0101110000010---")|FLD(ur(ua),8)|FLD(addr,20)|SB|FLD(1,47));
+          put(L,P("0101110000010---")|FLD(ur(ua)+1,8)|FLD(a64 && addr!=RZ? addr+1 : RZ,20)|S1|FLD(1,43));
+          addr=SB;
+        } else if(!a64 && addr!=RZ){
+          put(L,P("0101110010011---")|FLD(0xF,39)|FLD(addr,20)|SB); put(L,P("0101110010011---")|FLD(0xF,39)|FLD(RZ,20)|S1); addr=SB; } } }
     if(op12==0x98e) put(L,P("1110101111111---")|FLD(addr,8)|data|FLD(ty,20)|FLD(aop,23)|FLD((u32)off&0xFFFFF,28)|FLD(1,48));
     else put(L,P("11101101--------")|FLD(addr,8)|d|FLD(data,20)|FLD(ty,49)|FLD(aop,52)|FLD((u32)off&0xFFFFF,28)|FLD(1,48));
     return; }
@@ -392,16 +460,17 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
   case 0xfae: { /* LDGSTS.128 [Rs + soff], [Rg.64 + goff]: an async global -> shared copy, done at once here (LDG into
                    the tex result registers, STS from them). a disabled copy (predicate at 87-89, negated by 90) stores
                    zeros */
-    u32 sh=gr(L,d), gl=gr(L,F(w,24,8)); i32 goff=(i32)(F(w,32,12)<<20)>>20, soff=((i32)(F(w,48,16)<<16))>>12;
+    /* (starfox) the copy goes through R244-247: 4-aligned, Eden refuses a .128 on TO = R247 (Unaligned data registers) */
+    const u32 LQ=244u; u32 sh=gr(L,d), gl=gr(L,F(w,24,8)); i32 goff=(i32)(F(w,32,12)<<20)>>20, soff=((i32)(F(w,48,16)<<16))>>12;
     /* two encodings: the promoted copy (negate in bit 90) and the one with a cache descriptor in a uniform register
        pair (bits 64-69, negate in bit 70; the descriptor is only a cache policy) */
     u32 w2=(u32)w->hi; int promoted=(w2 & ~0x0780003Fu)==0x08101D40u, desc=(w2 & ~0x0380007Fu)==0x0C101C00u;
     u32 ep=F(w,87,3), en= promoted? F(w,90,1) : F(w,70,1);
     if(F(w,44,4) || (!promoted && !desc) || (gl!=RZ && (gl&1))){ untr(L,i,op12); return; }
-    for(u32 q=0;q<4;q++) put(L,P("0101110010011---")|FLD(0xF,39)|FLD(RZ,20)|(TO+q));
+    for(u32 q=0;q<4;q++) put(L,P("0101110010011---")|FLD(0xF,39)|FLD(RZ,20)|(LQ+q));
     { u64 g=L->guard; if(ep!=7 || en) L->guard=FLD(ep,16)|FLD(en,19);
-      put(L,P("1110111011010---")|FLD(gl,8)|TO|FLD((u32)goff&0xFFFFFF,20)|FLD(6,48)|FLD(1,45)); L->guard=g; }
-    put(L,P("1110111101011---")|FLD(sh,8)|TO|FLD((u32)soff&0xFFFFFF,20)|FLD(6,48)); return; }
+      put(L,P("1110111011010---")|FLD(gl,8)|LQ|FLD((u32)goff&0xFFFFFF,20)|FLD(6,48)|FLD(1,45)); L->guard=g; }
+    put(L,P("1110111101011---")|FLD(sh,8)|LQ|FLD((u32)soff&0xFFFFFF,20)|FLD(6,48)); return; }
   case 0x949: { /* BRX Ra: jumps to (pc + 16 + offset) + Ra, Ra from a jump table (LDC). the base is usually 0, the
                    program start; MKW's vertex shaders count from 0x30. Maxwell's BRX is relative, so it gets a marker
                    offset and shader.c maps the table's entries through g_sm86_nmap (Ampere instruction -> lowered
@@ -413,9 +482,23 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
   case 0x59f: { /* SURED.D.2D.ADD.STRONG.GPU U32 with a bound handle: MKW's exposure histogram (+1 per pixel into a
                    64x17 R32UI image). same check as Eglantine's lowering: words[2]==0x0010e000, 2D, bank<18 */
     u32 hi32=(u32)(w->hi&0xFFFFFFFFu), dim=F(w,61,3), hoff=F(w,40,14), bank=F(w,54,5);
-    if(hi32!=0x0010e000u || dim!=3 || bank>=18 || hoff>0x1FFF || F(w,59,2)){ untr(L,i,op12); return; }
+    /* (starfox) any atomic op (bits 87-90, Eden's AtomicOp order: ADD MIN MAX INC DEC AND OR XOR) and 3D (dim 5 = Eden
+       Type::_3D): Star Fox's clustered light grid does SURED.D.3D.ADD/.OR into a 3D R32UI surface (nvdisasm on the dump).
+       Refused before, the whole light-grid compute failed to build. SWR_SM86_SURED_OLD=1 = only MKW's 2D ADD */
+    static int sold=-1; if(sold<0) sold= getenv("SWR_SM86_SURED_OLD")!=NULL;
+    u32 sop= sold? 0 : F(w,87,4);
+    if((sold? hi32!=0x0010e000u || dim!=3 : (hi32&~(0xFu<<23))!=0x0010e000u || (dim!=3 && dim!=5) || sop>7 || (g_tex_bank>=0 && g_tex_bank!=(int)bank)) ||
+       bank>=18 || hoff>0x1FFF || F(w,59,2)){ untr(L,i,op12); return; }
     if(g_tex_bank<0) g_tex_bank=(int)bank;
-    put(L,P("11101011010-----")|FLD(gr(L,F(w,32,8)),0)|FLD(gr(L,F(w,24,8)),8)|FLD(3,33)|FLD(hoff&0x1FFF,36)|FLD(1,51)); return; }
+    put(L,P("11101011010-----")|FLD(gr(L,F(w,32,8)),0)|FLD(gr(L,F(w,24,8)),8)|FLD(sop,24)|FLD(dim,33)|FLD(hoff&0x1FFF,36)|FLD(1,51)); return; }
+  case 0x593: { /* (starfox) SUATOM.D.<dim>.<op>.STRONG.GPU Rd, [Ra], Rb with a bound handle (Star Fox's light grid:
+                   SUATOM.D.3D.ADD R8, [R0], R7, c0 handle 0x24). Maxwell SUATOM.D: dest 0, coords 8, operand 20, op 29,
+                   type 33, bound offset 36, U32 / IGN. bits 81-83 = PT (no predicate out) */
+    u32 hi32=(u32)(w->hi&0xFFFFFFFFu), dim=F(w,61,3), hoff=F(w,40,14), bank=F(w,54,5), sop=F(w,87,4);
+    if((hi32&~(0xFu<<23))!=0x001ee000u || (dim!=3 && dim!=5) || sop>8 || bank>=18 || hoff>0x1FFF || F(w,59,2) ||
+       (g_tex_bank>=0 && g_tex_bank!=(int)bank)){ untr(L,i,op12); return; }
+    if(g_tex_bank<0) g_tex_bank=(int)bank;
+    put(L,P("111010100-------")|gr(L,d)|FLD(gr(L,F(w,24,8)),8)|FLD(gr(L,F(w,32,8)),20)|FLD(sop,29)|FLD(dim,33)|FLD(hoff&0x1FFF,36)); return; }
   case 0x998: case 0x99c: { /* SULD.P / SUST.P with the handle in a register (bits 64-71): Maxwell's SULD / SUST with the
                                handle at 39 (bit 51 clear), which shader.c tracks back to its cbuf. dims 3-5 */
     int st= op12==0x99c; u32 data= st? gr(L,F(w,32,8)) : d, crd=gr(L,F(w,24,8)), hd=gr(L,F(w,64,8));
@@ -465,9 +548,12 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
     u32 dim=F(w,61,3), arr=(dim>>2)&1, type=dim&3, hoff=F(w,40,14), mask=F(w,72,4); if(!mask) mask=3;
     u32 ra=gr(L,F(w,24,8)), d1=gr(L,F(w,64,8));
     if(g_tex_bank<0) g_tex_bank=(int)F(w,54,5);
-    put(L,P("1101111101011---")|FLD(ra,8)|FLD(RZ,20)|TO|FLD(type<<1|arr,28)|FLD(mask,31)|FLD(hoff&0x1FFF,36));
-    u32 to[4]={d,d==RZ? RZ : d+1,d1,d1==RZ? RZ : d1+1}; u32 nr=0; for(int q=0;q<4;q++) if(mask>>q&1) nr++;
-    for(u32 q=0;q<nr;q++) if(to[q]!=RZ) movr(L,to[q],TO+q);
+    /* (starfox) Eden's TMML throws on mask bits 2-3 ("TMML BA results"; its LOD query gives 0 there anyway): ask for
+       bits 0-1 only and write 0 to the destinations of components 2-3 */
+    u32 qm=mask&3;
+    if(qm) put(L,P("1101111101011---")|FLD(ra,8)|FLD(RZ,20)|TO|FLD(type<<1|arr,28)|FLD(qm,31)|FLD(hoff&0x1FFF,36));
+    u32 to[4]={d,d==RZ? RZ : d+1,d1,d1==RZ? RZ : d1+1}; u32 k=0, src=0;
+    for(u32 q=0;q<4;q++) if(mask>>q&1){ if(to[k]!=RZ){ if(q<2) movr(L,to[k],TO+src); else put(L,P("0101110010011---")|FLD(0xF,39)|FLD(RZ,20)|to[k]); } if(q<2) src++; k++; }
     return; }
   case 0x883: { /* UP2UR URd, URZ, mask: the uniform predicates (in the predicates picked for them) as bits */
     u32 mask=F(w,32,32), dd=ur(F(w,16,6)); if(F(w,24,6)!=63 || mask>0x7F || F(w,76,2)){ untr(L,i,op12); return; }
@@ -529,7 +615,8 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
   case 0x95c:   /* BPT.TRAP after an assert check: the guard that leads here never holds in a working program */
   case 0x942: case 0x918: case 0x91a: case 0x992: case 0x9ab: case 0x98f: case 0x946: case 0x355: case 0x356: case 0x95d:
     put(L,P("0101000010110---")); return;                                                       /* BREAK, NOP, DEPBAR, MEMBAR, ERRBAR, CCTL, YIELD, BMOV, NANOSLEEP */
-  case 0xb1d: put(L,P("1111000010101---")); return;                                             /* BAR.SYNC */
+  case 0xb1d: put(L,P("1111000010101---")|FLD(7,39)|FLD(1,43)|FLD(1,44)); return;              /* BAR.SYNC 0: mode Sync (bit 39) with
+                     predicate PT (39-41) and immediate operands A = B = 0 (43, 44). Bare, Eden refused it ("Invalid encoding") */
   case 0x381: case 0x386: case 0x383: case 0x384: case 0x387: case 0x388:   /* the same without a uniform register in the address */
   case 0x981: case 0x984: case 0x983: case 0x986: case 0x988: case 0x987: { /* LDG LDS LDL STG STS STL */
     int nou= op12<0x900; op12=(op12&0xFF)|0x900;
@@ -539,10 +626,27 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
        STS.128 [R.X16] and the channels of neighbouring texels got mixed */
     u32 ash=F(w,78,2); if((op12==0x984 || op12==0x988) && ash){
       put(L,P("0011100-01001---")|FLD(ash+1,20)|FLD(addr,8)|SA); addr=SA; }
-    if((ua&63)!=63){ /* + uniform address */ put(L,P("0101110000010---")|FLD(addr,8)|FLD(ur(ua),20)|S2); addr=S2; }
+    /* (starfox) global addresses (LDG/STG), checked with nvdisasm -b SM86 on nvcc output and on bit flips of it:
+       bit 72 = .E (always on), bit 90 = Ra is 64-bit (Ra.64; 0 = Ra.U32, a 32-bit offset), bit 76 = the uniform
+       register is a memory descriptor (cache policy, CUDA's c[0][0x118]), 0 = it is a 64-bit base address added to Ra.
+       NVN 2 code does LDG [Ra.U32 + UR] with UR = a buffer address from c0 (0x80, 0xa0, 0xd0...). This used to add
+       only UR's low word with a 32-bit IADD and take .E from bit 90: every such address was cut to 32 bits, the load
+       read 0 (Eden: ConvertU64U32 -> no storage buffer found), the exposure computes measured black and the fleet
+       scenes blew out. Now the full 64-bit sum goes into the pair SB:S1 (UR first, so Eden's tracker meets the c0 read
+       of the base before anything in Ra), with .E. SWR_SM86_LDG_OLD=1 = the old lowering */
+    int glob= op12==0x981||op12==0x986; static int ldg_old=-1; if(ldg_old<0) ldg_old= getenv("SWR_SM86_LDG_OLD")!=NULL;
+    if(glob && !ldg_old){
+      int a64=F(w,90,1), desc= !nou && F(w,76,1);
+      if((ua&63)!=63 && !desc){
+        put(L,P("0101110000010---")|FLD(ur(ua),8)|FLD(addr,20)|SB|FLD(1,47));                                   /* IADD.CC lo */
+        put(L,P("0101110000010---")|FLD(ur(ua)+1,8)|FLD(a64 && addr!=RZ? addr+1 : RZ,20)|S1|FLD(1,43));          /* IADD.X hi */
+        addr=SB;
+      } else if(!a64 && addr!=RZ){   /* Ra.U32 alone: zero-extended */
+        put(L,P("0101110010011---")|FLD(0xF,39)|FLD(addr,20)|SB); put(L,P("0101110010011---")|FLD(0xF,39)|FLD(RZ,20)|S1); addr=SB; }
+    } else if((ua&63)!=63){ /* + uniform address */ put(L,P("0101110000010---")|FLD(addr,8)|FLD(ur(ua),20)|S2); addr=S2; }
     const char* pt= op12==0x981? "1110111011010---" : op12==0x984? "1110111101001---" : op12==0x983? "1110111101000---" :
                     op12==0x986? "1110111011011---" : op12==0x988? "1110111101011---" : "1110111101010---";
-    put(L,P(pt)|FLD(addr,8)|data|FLD((u32)off&0xFFFFFF,20)|FLD(sz,48)|FLD(op12==0x981||op12==0x986? F(w,90,1) : 0,45)); return; }
+    put(L,P(pt)|FLD(addr,8)|data|FLD((u32)off&0xFFFFFF,20)|FLD(sz,48)|FLD(glob? (ldg_old? F(w,90,1) : 1) : 0,45)); return; }
   case 0xb6c: case 0x36c: case 0xf6c: { /* TXD: coordinates in Ra (x, y[, layer]), the four gradients interleaved in Rb
                      (dx.x, dy.x, dx.y, dy.y) as on Maxwell. 0x36c: the handle first in Ra (Maxwell TXD.B the same),
                      0xf6c: the handle in a uniform register (Star Fox), copied in front of the coordinates */
@@ -551,7 +655,7 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
     u32 nc=(dim&3)+1+(dim>>2&1), mty=((dim&3)<<1)|(dim>>2&1);
     int bl= op12!=0xb6c;
     if(op12==0xf6c){ movr(L,TA,ur(F(w,40,6))); for(u32 q=0;q<nc && q<3;q++) movr(L,TA+1+q,ra+q); ra=TA; }
-    put(L,P(bl? "1101111001------" : "1101111000------")|FLD(ra,8)|FLD(rb,20)|TO|FLD(mty,28)|FLD(mask,31)|FLD(bl? 0 : F(w,40,14),36)|FLD(F(w,90,1),49));
+    put(L,P(bl? "1101111001------" : "1101111000------")|FLD(ra,8)|FLD(rb,20)|TO|FLD(mty,28)|FLD(mask,31)|FLD(bl? 0 : F(w,40,14),36)|FLD(F(w,90,1),49)|sparse_pd(w));
     u32 nr=0; for(int q=0;q<4;q++) if(mask>>q&1) nr++;
     u32 to[4]={d,d==RZ? RZ : d+1,d1,d1==RZ? RZ : d1+1};
     for(u32 q=0;q<nr;q++) if(to[q]!=RZ) movr(L,to[q],TO+q);
@@ -563,7 +667,16 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
     u32 hoff= bl||ubl? 0 : F(w,40,14), hidx=F(w,54,5);
     u32 ra=gr(L,F(w,24,8)), rb=gr(L,F(w,32,8)), d1=gr(L,F(w,64,8)); u32 mask=F(w,72,4); if(!mask) mask=1;
     if(!bl && !ubl && g_tex_bank<0) g_tex_bank=(int)hidx;   /* the bank of the bound handle (NVN2: 2), Maxwell takes it from tex_cb_index instead */
-    if(kind==3){ put(L,P(bl? "1101111101010---" : "1101111101001---")|FLD(ra,8)|d|FLD(F(w,62,2)==0? 1 : 2,22)|FLD(mask,31)|FLD(hoff,36)); return; }
+    if(kind==3){ /* TXQ. (starfox) the components go to d, d+1, d1, d1+1 like TEX's; the Maxwell TXQ writes them packed from
+                    its one destination, so a third one (TXQ R1, R4: width R4, height R5, depth R1) landed in R6 and R1 kept
+                    the LOD (0). Star Fox's BRDF LUT bake (32x32x8, SUST.P.3D) then saw depth 0, every thread exited, the LUT
+                    stayed zero and lit materials sampling it went black. SWR_SM86_TXQ_OLD=1 = the old packed write */
+      static int tq=-1; if(tq<0) tq= getenv("SWR_SM86_TXQ_OLD")!=NULL;
+      u32 nr=0; for(int q=0;q<4;q++) if(mask>>q&1) nr++;
+      int split= !tq && nr>2 && d1!=RZ && d1!=d+2;
+      put(L,P(bl? "1101111101010---" : "1101111101001---")|FLD(ra,8)|(split? (u64)TO : d)|FLD(F(w,62,2)==0? 1 : 2,22)|FLD(mask,31)|FLD(hoff,36));
+      if(split){ u32 to[4]={d,d==RZ? RZ : d+1,d1,d1+1}; for(u32 q=0;q<nr;q++) if(to[q]!=RZ) movr(L,to[q],TO+q); }
+      return; }
     u32 dim=F(w,61,3); int arr=dim>>2&1, type=dim&3; u32 lodm=kind==2? 0 : F(w,87,3); int aoffi= kind==2? F(w,76,2)==1 : F(w,76,1); int dc= kind==1? 0 : F(w,78,1);
     /* TLD4 bits 76-77 = 2: per-tap offsets (PTP), two registers of packed x/y pairs after the coordinates */
     int ptp= kind==2 && F(w,76,2)==2;
@@ -594,8 +707,8 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
     u64 base= kind==1? P(bl? "11011101--------" : "11011100--------")|FLD(lodm==3,55)|FLD(aoffi,35) :
               kind==2? (bl? P("1101111011------")|FLD(dc,50)|FLD(ptp? 2 : aoffi,36)|FLD(F(w,87,2),38)
                           : P("110010----------")|FLD(dc,50)|FLD(ptp? 2 : aoffi,54)|FLD(F(w,87,2),56)) :
-                       P(bl? "1101111010------" : "11000-----------")|FLD(dc,50)|FLD(aoffi,54)|FLD(lodm,55);
-    put(L,base|FLD(ra,8)|FLD(rb,20)|dst|FLD((u32)(type<<1|arr),28)|FLD(mask,31)|(bl && kind==2? 0 : FLD(hoff,36)));
+                       P(bl? "1101111010------" : "11000-----------")|FLD(dc,50)|texb_lod(bl,aoffi,lodm);
+    put(L,base|FLD(ra,8)|FLD(rb,20)|dst|FLD((u32)(type<<1|arr),28)|FLD(mask,31)|(bl && kind==2? 0 : FLD(hoff,36))|sparse_pd(w));
     /* results: packed components go to d, d+1, d1, d1+1 */
     u32 nr=0; for(int q=0;q<4;q++) if(mask>>q&1) nr++;
     u32 to[4]={d,d==RZ? RZ : d+1,d1,d1==RZ? RZ : d1+1};
@@ -626,10 +739,16 @@ static void lower1(Lw* L, const W128* w, u32 i, u32 n){
   u32 o9= uni? (op9&0x17F) : op9;
   int gsp= uop && pg!=7 && (g_upspill>>pg&1);
   int dsp=-1; if(uni && (o9==0x00c || o9==0x012) && (o9==0x012 || F(w,84,3)==7) && F(w,81,3)!=7 && (g_upspill>>F(w,81,3)&1)) dsp=(int)F(w,81,3);
+  /* (starfox) VOTEU writes a uniform predicate too (81-83): with that UP spilled it was left untranslated (0x886 in the
+     untranslated list, mistaken for a DLSS op), so the vote never happened — Star Fox's lit-material light loop picks
+     a texture handle with @!UP0 right after VOTEU.ALL UP0, P0. SWR_SM86_VOTEU_OLD=1 = the old path */
+  { static int vo=-1; if(vo<0) vo= getenv("SWR_SM86_VOTEU_OLD")!=NULL;
+    if(!vo && op12==0x886 && F(w,81,3)!=7 && (g_upspill>>F(w,81,3)&1)) dsp=(int)F(w,81,3); }
   if(!gsp && dsp<0){ lower1i(L,w,i,n); return; }
   /* guard and output can both be spilled: each borrows a predicate the instruction doesn't name, saved and put back */
   u32 busy=0; if(uop && pg!=7 && !gsp) busy|=1u<<upm(pg); if(!uop && pg!=7) busy|=1u<<pg;
   if(uni && o9==0x00c){ u32 pc=F(w,87,3); if(pc!=7) busy|=1u<<upm(pc); }
+  if(op12==0x886 && F(w,87,3)!=7) busy|=1u<<F(w,87,3);   /* VOTEU's source is a regular predicate: don't borrow it */
   u32 keys[2], slots[2], nk=0; if(gsp) keys[nk++]=pg; if(dsp>=0 && (!nk || keys[0]!=(u32)dsp)) keys[nk++]=(u32)dsp;
   u32 mask=0; int old[2];
   for(u32 q=0;q<nk;q++){ int v=6; while(v>=0 && ((busy|mask)>>v&1)) v--; if(v<0){ untr(L,i,op12); return; } slots[q]=(u32)v; mask|=1u<<v; old[q]=g_upmap[keys[q]]; }
@@ -648,6 +767,8 @@ static void lower1(Lw* L, const W128* w, u32 i, u32 n){
 u8* sm86_lower(const u8* code, u32 max_bytes, int has_sph, u32* out_len, u32* alen, Sm86Info* inf){
   u32 hdr= has_sph? 0x50 : 0; if(max_bytes<hdr+16) return NULL;
   u32 n=(max_bytes-hdr)/16; g_tex_bank=-1;
+  { u32 h=2166136261u; u32 lim= max_bytes-hdr<512? max_bytes-hdr : 512; for(u32 k=0;k<lim;k++){ h^=code[hdr+k]; h*=16777619u; } g_shash=h;
+    static int lg=-1; if(lg<0) lg= getenv("SWR_SM86_SPARSE_SEL")!=NULL; if(lg) fprintf(stderr,"sm86: shader hash %08x\n",h); }
   /* length: past the last EXIT / self branch that's beyond every forward target */
   u32 end=0, maxt=0;
   for(u32 i=0;i<n;i++){ W128 w; memcpy(&w,code+hdr+i*16,16); u32 op=F(&w,0,12);
@@ -710,7 +831,18 @@ u8* sm86_lower(const u8* code, u32 max_bytes, int has_sph, u32* out_len, u32* al
     for(u32 i=0;i<end && g_sm86_nrets<64;i++){ W128 w; memcpy(&w,code+hdr+i*16,16); if(F(&w,0,12)==0x944) g_sm86_rets[g_sm86_nrets++]=i+1; } }
   g_nbrxb=0;
   Lw L={0}; L.maxreg=-1; L.amap=malloc(sizeof(u32)*(end+1)); L.namp=end;
-  for(u32 i=0;i<end;i++){ W128 w; memcpy(&w,code+hdr+i*16,16); L.amap[i]=L.n; g_cur=&w; lower1(&L,&w,i,end); g_cur=NULL; L.guard=0; }
+  /* debug: SWR_SM86_PATCH=hash:off:m[:off:m...] patches Ampere instructions of one shader before lowering (off = byte offset
+     in the code, as nvdisasm prints it; m = u: guard PT (always), k: guard !PT (never), n: NOP) */
+  static u32 pth=0, poff[64]; static char pm[64]; static int np=-1;
+  if(np<0){ np=0; const char* e=getenv("SWR_SM86_PATCH"); if(e){ char* q; pth=(u32)strtoul(e,&q,16);
+      while(*q==':' && np<64){ poff[np]=(u32)strtoul(q+1,&q,16); if(*q!=':') break; pm[np]=q[1]; q+=2; np++; } } }
+  for(u32 i=0;i<end;i++){ W128 w; memcpy(&w,code+hdr+i*16,16);
+    if(np && g_shash==pth) for(int k=0;k<np;k++) if(poff[k]==i*16){
+      if(pm[k]=='u') w.lo=(w.lo&~0xF000ull)|0x7000ull; else if(pm[k]=='k') w.lo=(w.lo&~0xF000ull)|0xF000ull;
+      else if(pm[k]=='n'){ w.lo=0x7918ull; w.hi=0; }
+      else if(pm[k]=='o') g_patch_old=1;
+      fprintf(stderr,"sm86 patch %08x @%x %c\n",pth,i*16,pm[k]); }
+    g_cur_i=i; g_cur_end=end; g_trace_h=pth; L.amap[i]=L.n; g_cur=&w; lower1(&L,&w,i,end); g_cur=NULL; L.guard=0; g_patch_old=0; }
   L.amap[end]=L.n; L.guard=FLD(7,16); put(&L,P("111000110000----")|0xF);   /* EXIT at the end in case the last block falls through */
   /* layout: SPH, then groups of control word + 3 instructions */
   u32 nm=L.n, words=hdr/8 + ((nm+2)/3)*4 + 4;

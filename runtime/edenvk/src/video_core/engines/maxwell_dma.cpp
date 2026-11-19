@@ -17,6 +17,8 @@
 #include "video_core/renderer_base.h"
 #include "video_core/textures/decoders.h"
 
+#include <cstdio>
+extern int swr_trace_on;   // (starfox) SWR_EVK_TRACE, glue/edenvk_glue.cpp
 namespace Tegra::Engines {
 
 using namespace Texture;
@@ -63,6 +65,13 @@ void MaxwellDMA::Launch() {
     // TODO(Subv): Perform more research and implement all features of this engine.
     const LaunchDMA& launch = regs.launch_dma;
     ASSERT(launch.interrupt_type == LaunchDMA::InterruptType::NONE);
+    if (::swr_trace_on) {   // (starfox) SWR_EVK_TRACE: copy engine launches (render target -> history copies are DMA)
+        std::fprintf(stderr, "T dma %llx -> %llx multi %u src %s dst %s len %u lines %u remap %u src %ux%u bh %u dst %ux%u bh %u\n",
+                     (unsigned long long)GPUVAddr(regs.offset_in), (unsigned long long)GPUVAddr(regs.offset_out), (unsigned)launch.multi_line_enable,
+                     launch.src_memory_layout == LaunchDMA::MemoryLayout::PITCH ? "pitch" : "block", launch.dst_memory_layout == LaunchDMA::MemoryLayout::PITCH ? "pitch" : "block",
+                     regs.line_length_in, regs.line_count, (unsigned)launch.remap_enable, regs.src_params.width, regs.src_params.height,
+                     (unsigned)regs.src_params.block_size.height, regs.dst_params.width, regs.dst_params.height, (unsigned)regs.dst_params.block_size.height);
+    }
 
     if (launch.multi_line_enable) {
         const bool is_src_pitch = launch.src_memory_layout == LaunchDMA::MemoryLayout::PITCH;

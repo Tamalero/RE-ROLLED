@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
+#include <cstring>
 
 #include <algorithm>
 #include <memory>
@@ -15,6 +16,24 @@
 #include "video_core/guest_memory.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/texture_cache/util.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+namespace swr_dl {   // (starfox, debug) SWR_EVK_DL_STATS=1: GPU-written buffer tracking and downloads, every 5 s
+inline unsigned long long marks, mark_bytes, commits, commit_bytes, pops, pop_bytes;
+inline void tick() {
+    static const bool on = std::getenv("SWR_EVK_DL_STATS") != nullptr;
+    if (!on) return;
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(5)) return;
+    last = now;
+    std::fprintf(stderr, "edenvk: buffers written by the GPU %llu (%llu KB), downloads committed %llu (%llu KB), written back %llu (%llu KB)\n",
+                 marks, mark_bytes >> 10, commits, commit_bytes >> 10, pops, pop_bytes >> 10);
+    marks = mark_bytes = commits = commit_bytes = pops = pop_bytes = 0;
+}
+} // namespace swr_dl
 
 namespace VideoCommon {
 
@@ -663,6 +682,7 @@ void BufferCache<P>::CommitAsyncFlushesHigh() {
         buffer.MarkUsage(copy.src_offset, copy.size);
         runtime.CopyBuffer(download_staging.buffer, buffer, copies, false);
         normalized_copies.push_back(second_copy);
+        ++swr_dl::commits; swr_dl::commit_bytes += copy.size; swr_dl::tick();
     }
     runtime.PostCopyBarrier();
     pending_downloads.emplace_back(std::move(normalized_copies));
@@ -699,6 +719,7 @@ void BufferCache<P>::PopAsyncBuffers() {
         async_downloads.ForEachInRange(device_addr, copy.size, [&](DAddr start, DAddr end, s32) {
             device_memory.WriteBlockUnsafe(start, &read_mapped_memory[start - device_addr],
                                            end - start);
+            ++swr_dl::pops; swr_dl::pop_bytes += end - start;
         });
         async_downloads.Subtract(device_addr, copy.size, [&](DAddr start, DAddr end) {
             gpu_modified_ranges.Subtract(start, end - start);
@@ -948,6 +969,22 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
             return alignment > 1 && (offset % alignment) != 0;
         }
     }();
+    {   // (starfox) SWR_EVK_CBUF_PAD=1: a cbuf bound smaller than the shader reads (indexed access) gets a zero-padded
+        // copy, so reads past its end return 0 as on the GPU (Star Fox's 256-byte "no lights" placeholder, indexed far
+        // past its end by the lit-material shader's light loop)
+        static const bool pad = std::getenv("SWR_EVK_CBUF_PAD") != nullptr;
+        const u32 declared = (*channel_state->uniform_buffer_sizes)[stage][index];
+        if constexpr (!IS_OPENGL) {
+            if (pad && binding.size < declared && device_addr != 0) {
+                channel_state->fast_bound_uniform_buffers[stage] |= 1u << binding_index;
+                channel_state->uniform_buffer_binding_sizes[stage][binding_index] = declared;
+                const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, declared);
+                device_memory.ReadBlockUnsafe(device_addr, span.data(), binding.size);
+                std::memset(span.data() + binding.size, 0, declared - binding.size);
+                return;
+            }
+        }
+    }
     const bool use_fast_buffer = needs_alignment_stream
         || (has_host_buffer && size <= channel_state->uniform_buffer_skip_cache_size
             && !memory_tracker.IsRegionGpuModified(device_addr, size));
@@ -1530,6 +1567,7 @@ void BufferCache<P>::MarkWrittenBuffer(BufferId buffer_id, DAddr device_addr, u3
     memory_tracker.MarkRegionAsGpuModified(device_addr, size);
     gpu_modified_ranges.Add(device_addr, size);
     uncommitted_gpu_modified_ranges.Add(device_addr, size);
+    ++swr_dl::marks; swr_dl::mark_bytes += size; swr_dl::tick();
 }
 
 template <class P>

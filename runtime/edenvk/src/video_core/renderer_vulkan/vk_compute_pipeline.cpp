@@ -1,3 +1,5 @@
+#include <array>
+#include <vector>
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -24,6 +26,8 @@
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "common/logging.h"
 #include "common/settings.h"
+
+extern std::vector<std::array<u64, 4>> swr_last_cs_images;   // (starfox) defined in glue/edenvk_glue.cpp
 
 namespace Vulkan {
 
@@ -219,6 +223,22 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
         add_image(desc, desc.is_written);
     }
     texture_cache.FillImageViews(std::span(views.data(), views.size()), true);
+    {   // (starfox) this dispatch's sampled textures (kind 0) and storage images (kind 1 read, 2 written), for the
+        // DLSS stand-in in the glue: {gpu address, width, height, format | kind << 16}
+        ::swr_last_cs_images.clear();
+        size_t k = 0;
+        for (const auto& d : info.texture_buffer_descriptors) k += d.count;
+        for (const auto& d : info.image_buffer_descriptors) k += d.count;
+        const auto rec = [&](u64 kind) {
+            if (k < views.size() && views[k].id != VideoCommon::NULL_IMAGE_VIEW_ID) {
+                const auto& v = texture_cache.GetImageView(views[k].id);
+                ::swr_last_cs_images.push_back({v.gpu_addr, v.size.width, v.size.height, static_cast<u64>(v.format) | (kind << 16)});
+            }
+            ++k;
+        };
+        for (const auto& d : info.texture_descriptors) for (u32 i = 0; i < d.count; ++i) rec(0);
+        for (const auto& d : info.image_descriptors) for (u32 i = 0; i < d.count; ++i) rec(d.is_written ? 2 : 1);
+    }
 
     buffer_cache.UnbindComputeTextureBuffers();
     size_t index{};

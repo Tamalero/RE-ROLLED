@@ -1,3 +1,8 @@
+#include <vector>
+#include <string>
+#include <functional>
+#include <cstdio>
+#include <cstdlib>
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -526,7 +531,114 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
         const std::optional<ConstBufferAddr> track_addr{TrackCached(inst.Arg(0), env, host_info, block)};
 
         if (!track_addr) {
-            throw NotImplementedException("Failed to track bindless texture constant buffer");
+            // (starfox) a handle that can't be traced to a constant buffer used to drop the whole pipeline, and its draws
+            // were skipped (Star Fox's cutscenes lost lights and glows). Now the texture comes from the bound texture
+            // buffer's first handle slot: the draw runs, possibly with a wrong texture. SWR_EVK_BINDLESS_STRICT=1 = throw
+            static const bool strict = std::getenv("SWR_EVK_BINDLESS_STRICT") != nullptr;
+            if (strict) {
+                throw NotImplementedException("Failed to track bindless texture constant buffer");
+            }
+            // (starfox) first try the inputs of the branch merges (Phi) the handle comes through: Star Fox's handles reach the
+            // sampler as Phi(c2[0x220] | c2[0x5c0], <a float that lives in the same register on another path>) and Eden's
+            // tracker stops at the merge. Take the first input that tracks to a constant buffer
+            {
+                std::vector<const IR::Inst*> seen;
+                std::optional<ConstBufferAddr> found;
+                std::vector<ConstBufferAddr> cands;
+                int others = 0;
+                const std::function<void(const IR::Value&, int)> search = [&](const IR::Value& v, int depth) {
+                    static const bool full = std::getenv("SWR_EVK_BINDLESS_DUMP") != nullptr;   // dump: walk every input
+                    if ((!full && found && found->has_secondary) || depth > 10 || v.IsImmediate() || v.IsEmpty()) return;
+                    const IR::Inst* in = v.InstRecursive();
+                    if (std::find(seen.begin(), seen.end(), in) != seen.end()) return;
+                    seen.push_back(in);
+                    if (in->GetOpcode() == IR::Opcode::Phi) {
+                        for (size_t i = 0; i < in->NumArgs(); ++i) search(in->Arg(i), depth + 1);
+                        return;
+                    }
+                    // only handles from the bound texture-handle buffer (c2 for Star Fox), so a data value from another
+                    // buffer (c6[0x3cc] in run texD) isn't taken for one; a texture+sampler pair is preferred
+                    if (const auto a = TryGetConstBuffer(in, env, host_info, block)) {
+                        cands.push_back(*a);
+                        if (a->index == env.TextureBoundBuffer() && (a->has_secondary || !found)) found = a;
+                    } else {
+                        ++others;
+                    }
+                };
+                search(inst.Arg(0), 0);
+                {   // SWR_EVK_BINDLESS_DUMP: every candidate behind the merges (one real handle, or several chosen at run time?)
+                    static const bool dump = std::getenv("SWR_EVK_BINDLESS_DUMP") != nullptr; static int nc = 0;
+                    if (dump && nc < 40) {
+                        ++nc;
+                        std::string o;
+                        for (const auto& c : cands) o += fmt::format(" c{}[{:#x}]{}", c.index, c.offset, c.has_secondary ? fmt::format("|c{}[{:#x}]", c.secondary_index, c.secondary_offset) : std::string{});
+                        std::fprintf(stderr, "edenvk: merge candidates (bound c%u):%s; %d non-handle inputs\n", env.TextureBoundBuffer(), o.c_str(), others);
+                    }
+                }
+                // opt-in again (SWR_EVK_BINDLESS_PHI=1): with it the comm overlay/portrait renders, but some lighting passes
+                // go black (runs texD/texE, even restricted to c2): the merge picks between different textures at run time,
+                // so one static choice is wrong. The c<bound>[0] fallback keeps the lights. Proper fix: a descriptor array
+                // indexed by the path taken
+                static const bool use_phi = std::getenv("SWR_EVK_BINDLESS_PHI") != nullptr;
+                // (11-18) SWR_EVK_BINDLESS_ONE=1: with ONE candidate behind the merge (c2[0x220]+sampler in Star Fox's lit
+                // materials), take it instead of c<bound>[0]. Tested on the VM (oneNew vs oneOld): lit objects go BLACK with
+                // it, so the candidate is the wrong texture there (the real handle is probably an OR of two cbuf words,
+                // ULOP3 c2[0x5c0] | c2[0x228], which the tracker doesn't model). Opt-in for experiments only
+                static const bool one_new = std::getenv("SWR_EVK_BINDLESS_ONE") != nullptr;
+                // SWR_EVK_BINDLESS_ONE_MAX=N: only the first N such sites (bisecting which one turns lit objects black)
+                static const int one_max = [] { const char* e = std::getenv("SWR_EVK_BINDLESS_ONE_MAX"); return e ? std::atoi(e) : 1 << 30; }();
+                static int one_n = 0;
+                // SWR_EVK_BINDLESS_ONE_OFFS=hex[,hex]: only candidates at these c<bound> offsets
+                static const std::vector<u32> one_offs = [] { std::vector<u32> v; if (const char* e = std::getenv("SWR_EVK_BINDLESS_ONE_OFFS")) { while (*e) { char* q; v.push_back(static_cast<u32>(std::strtoul(e, &q, 16))); if (q == e) break; e = q; if (*e == ',') ++e; } } return v; }();
+                const bool off_ok = one_offs.empty() || (found && std::find(one_offs.begin(), one_offs.end(), found->offset) != one_offs.end());
+                if (found && one_new && off_ok && cands.size() == 1 && one_n++ < one_max) {
+                    // SWR_EVK_BINDLESS_ONE_ADJ=<signed bytes>: shift the picked texture word (11-18 test: the lit FS's
+                    // screen-space mask is c2[0x210] = the AO output, the search reports c2[0x220])
+                    static const int adj = [] { const char* e = std::getenv("SWR_EVK_BINDLESS_ONE_ADJ"); return e ? std::atoi(e) : 0; }();
+                    if (adj) found->offset = static_cast<u32>(static_cast<s32>(found->offset) + adj);
+                    static int s1 = 0;
+                    if (s1 < 64) { ++s1; std::fprintf(stderr, "edenvk: bindless handle: the one candidate behind a merge #%d: c%u[0x%x]%s (%d non-handle inputs) %s type %u stage %d\n", one_n - 1, found->index, found->offset, found->has_secondary ? " (+ sampler)" : "", others,
+                                                   std::string(IR::NameOf(inst.GetOpcode())).c_str(), static_cast<u32>(inst.Flags<IR::TextureInstInfo>().type.Value()), static_cast<int>(env.ShaderStage())); }
+                    return TextureInst{.cbuf = *found, .inst = &inst, .block = block};
+                }
+                if (found && use_phi) {
+                    static int sp = 0;
+                    if (sp < 8) { ++sp; std::fprintf(stderr, "edenvk: bindless handle found behind a branch merge: c%u[0x%x]%s\n", found->index, found->offset, found->has_secondary ? " (+ sampler)" : ""); }
+                    return TextureInst{.cbuf = *found, .inst = &inst, .block = block};
+                }
+            }
+            static int said = 0;
+            if (said < 8) { ++said; std::fprintf(stderr, "edenvk: bindless texture handle not traced: using c%u[0] instead\n", env.TextureBoundBuffer()); }
+            {   // SWR_EVK_BINDLESS_DUMP=1: the IR chain that makes the handle (4 levels), so the pattern can be supported
+                static const bool dump = std::getenv("SWR_EVK_BINDLESS_DUMP") != nullptr; static int nd = 0;
+                if (dump && nd < 12) {
+                    ++nd;
+                    std::string out;
+                    const std::function<void(const IR::Value&, int)> walk = [&](const IR::Value& v, int depth) {
+                        if (v.IsEmpty()) { out += "?"; return; }
+                        if (v.IsImmediate()) { out += v.Type() == IR::Type::U32 ? fmt::format("#{:x}", v.U32()) : std::string("#imm"); return; }
+                        const IR::Inst* in = v.InstRecursive();
+                        out += std::string(IR::NameOf(in->GetOpcode()));
+                        if (depth >= 4) return;
+                        out += "(";
+                        for (size_t i = 0; i < in->NumArgs(); ++i) { if (i) out += ","; walk(in->Arg(i), depth + 1); }
+                        out += ")";
+                    };
+                    walk(inst.Arg(0), 0);
+                    std::fprintf(stderr, "edenvk: untraced handle = %s\n", out.c_str());
+                }
+            }
+            addr = ConstBufferAddr{
+                .index = env.TextureBoundBuffer(),
+                .offset = 0,
+                .shift_left = 0,
+                .secondary_index = 0,
+                .secondary_offset = 0,
+                .secondary_shift_left = 0,
+                .dynamic_offset = {},
+                .count = 1,
+                .has_secondary = false,
+            };
         } else {
             addr = *track_addr;
         }
@@ -718,6 +830,113 @@ void PatchTexelFetch(IR::Block& block, IR::Inst& inst, TexturePixelFormat pixel_
 }
 } // Anonymous namespace
 
+// (starfox) bindless handles that reach a texture instruction through branch merges (Phi) holding several candidate
+// handles — Star Fox's uber-shaders pick one of ~6 textures per material at run time, e.g.
+// Phi(c2[0x218]|c2[0x5c8], c2[0x260]|c2[0x5c8], c2[0x250]|c2[0x5c0], c2[0x248], c6[0x3cc], <float on another path>).
+// Eden's tracker can't follow a merge, and any single static pick is wrong for some materials (black lighting passes).
+// Here each such instruction becomes one copy per candidate (with a constant, trackable handle) and the result whose
+// handle equals the run-time handle is selected (the first candidate when none does). Writes and atomics are left alone.
+// SWR_EVK_BINDLESS_NO_MULTI=1 turns it off
+static int swr_stage;   // where SwrExpandOne is, for the error message
+// Expands one instruction (see above); returns the copies (empty: not expanded, the caller does the usual MakeInst)
+static std::vector<IR::Inst*> SwrExpandOne(Environment& env, IR::Block* block, IR::Inst* inst, const HostTranslateInfo& host_info) {
+    static const bool off = std::getenv("SWR_EVK_BINDLESS_NO_MULTI") != nullptr;
+    static int said = 0;
+    if (off) return {};
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::BindlessImageSampleImplicitLod: case IR::Opcode::BindlessImageSampleExplicitLod:
+    case IR::Opcode::BindlessImageSampleDrefImplicitLod: case IR::Opcode::BindlessImageSampleDrefExplicitLod:
+    case IR::Opcode::BindlessImageGather: case IR::Opcode::BindlessImageGatherDref:
+    case IR::Opcode::BindlessImageFetch: case IR::Opcode::BindlessImageQueryDimensions:
+    case IR::Opcode::BindlessImageQueryLod: case IR::Opcode::BindlessImageGradient:
+        break;
+    default:
+        if (said < 24) { ++said; std::fprintf(stderr, "edenvk: merged handles: %s not expanded (opcode)\n", std::string(IR::NameOf(inst->GetOpcode())).c_str()); }
+        return {};
+    }
+    // the residency query of a sparse sample (GetSparseFromOp) is handled below; anything else attached is not
+    swr_stage = 1;
+    IR::Inst* const orig_sparse = inst->GetAssociatedPseudoOperation(IR::Opcode::GetSparseFromOp);
+    swr_stage = 2;
+    // (no in-bounds query here: Eden keeps the sparse and in-bounds pseudo-ops in one union, so asking for the other
+    // one throws "Invalid pseudo-instruction"; a sample has the sparse one only)
+    std::vector<const IR::Inst*> seen;
+    std::vector<ConstBufferAddr> cands;
+    const std::function<void(const IR::Value&, int)> search = [&](const IR::Value& v, int depth) {
+        if (depth > 12 || cands.size() >= 8 || v.IsImmediate() || v.IsEmpty()) return;
+        const IR::Inst* in = v.InstRecursive();
+        if (std::find(seen.begin(), seen.end(), in) != seen.end()) return;
+        seen.push_back(in);
+        if (in->GetOpcode() == IR::Opcode::Phi) {
+            for (size_t i = 0; i < in->NumArgs(); ++i) search(in->Arg(i), depth + 1);
+            return;
+        }
+        const auto a = TryGetConstBuffer(in, env, host_info, block);
+        if (!a || a->count != 1) return;
+        for (const auto& c : cands) {
+            if (c.index == a->index && c.offset == a->offset && c.has_secondary == a->has_secondary &&
+                c.secondary_index == a->secondary_index && c.secondary_offset == a->secondary_offset) return;
+        }
+        cands.push_back(*a);
+    };
+    swr_stage = 3;
+    search(inst->Arg(0), 0);
+    swr_stage = 4;
+    const IR::Type type = inst->Type();
+    size_t comps = 0;
+    if (type == IR::Type::F32x4 || type == IR::Type::U32x4) comps = 4;
+    else if (type == IR::Type::F32 || type == IR::Type::U32) comps = 1;
+    if (cands.size() < 2 || !comps) {
+        if (said < 24) { ++said; std::fprintf(stderr, "edenvk: merged handles: not expanded (%zu candidates, type %d)\n", cands.size(), static_cast<int>(type)); }
+        return {};
+    }
+    const auto at = IR::Block::InstructionList::s_iterator_to(*inst);
+    IR::IREmitter ir{*block, at};
+    const IR::U32 runtime_handle{inst->Arg(0)};
+    std::vector<IR::Inst*> copies;
+    std::vector<IR::U1> matches;
+    for (const auto& c : cands) {
+        IR::U32 h{ir.GetCbuf(ir.Imm32(c.index), ir.Imm32(c.offset))};
+        if (c.shift_left) h = IR::U32{ir.ShiftLeftLogical(h, ir.Imm32(c.shift_left))};
+        if (c.has_secondary) {
+            IR::U32 h2{ir.GetCbuf(ir.Imm32(c.secondary_index), ir.Imm32(c.secondary_offset))};
+            if (c.secondary_shift_left) h2 = IR::U32{ir.ShiftLeftLogical(h2, ir.Imm32(c.secondary_shift_left))};
+            h = ir.BitwiseOr(h, h2);
+        }
+        swr_stage = 5;
+        const auto cit = block->PrependNewInst(at, *inst);
+        swr_stage = 6;
+        cit->SetArg(0, h);
+        copies.push_back(&*cit);
+        matches.push_back(ir.IEqual(runtime_handle, h));
+    }
+    IR::Value combined;
+    if (comps == 1) {
+        combined = IR::Value{copies[0]};
+        for (size_t k = 1; k < copies.size(); ++k) combined = ir.Select(matches[k], IR::Value{copies[k]}, combined);
+    } else {
+        IR::Value e[4];
+        for (size_t i = 0; i < 4; ++i) {
+            e[i] = ir.CompositeExtract(IR::Value{copies[0]}, i);
+            for (size_t k = 1; k < copies.size(); ++k) e[i] = ir.Select(matches[k], ir.CompositeExtract(IR::Value{copies[k]}, i), e[i]);
+        }
+        combined = ir.CompositeConstruct(e[0], e[1], e[2], e[3]);
+    }
+    swr_stage = 7;
+    if (orig_sparse) {   // each copy gets its own residency query, selected like the colour
+        IR::Value res{ir.GetSparseFromOp(IR::Value{copies[0]})};
+        for (size_t k = 1; k < copies.size(); ++k) res = ir.Select(matches[k], IR::Value{ir.GetSparseFromOp(IR::Value{copies[k]})}, res);
+        swr_stage = 8;
+        orig_sparse->ReplaceUsesWith(res);
+    }
+    swr_stage = 9;
+    inst->ReplaceUsesWith(combined);
+    swr_stage = 10;
+    static int done = 0;
+    if (done < 24) { ++done; std::fprintf(stderr, "edenvk: merged handles: a texture instruction now picks among %zu handles at run time\n", copies.size()); }
+    return copies;
+}
+
 void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo& host_info) {
     // reset per-pass caches
     env.cbuf_word_cache.clear();
@@ -729,6 +948,21 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         for (IR::Inst& inst : block->Instructions()) {
             if (!IsTextureInstruction(inst)) {
                 continue;
+            }
+            if (IsBindless(inst) && !TrackCached(inst.Arg(0), env, host_info, block)) {
+                // (starfox) a handle behind branch merges: one copy per candidate, chosen at run time
+                std::vector<IR::Inst*> copies;
+                try {
+                    copies = SwrExpandOne(env, block, &inst, host_info);
+                } catch (const std::exception& e) {
+                    static int ne = 0;
+                    if (ne < 12) { ++ne; std::fprintf(stderr, "edenvk: merged handles: expansion threw at stage %d: %s\n", swr_stage, e.what()); }
+                    throw;
+                }
+                if (!copies.empty()) {
+                    for (IR::Inst* const c : copies) to_replace.push_back(MakeInst(env, block, *c, host_info));
+                    continue;
+                }
             }
             to_replace.push_back(MakeInst(env, block, inst, host_info));
         }

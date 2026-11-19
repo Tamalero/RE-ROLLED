@@ -26,6 +26,10 @@
 #include "video_core/texture_cache/util.h"
 #include "video_core/textures/decoders.h"
 
+#include <execinfo.h>
+extern "C" unsigned long long gmmu_translate(unsigned long long);   // (starfox) the runtime's own GPU page table (nvdrv.c)
+
+extern unsigned long long swr_present_count;   // (starfox) glue/edenvk_glue.cpp
 namespace VideoCommon {
 
 using Tegra::Texture::TICEntry;
@@ -139,6 +143,13 @@ void TextureCache<P>::RunGarbageCollector() {
             return false;
         }
         if (must_download) {
+            if (std::getenv("SWR_EVK_FLUSH_LOG")) {   // (starfox, debug) a whole image written back to guest memory
+                static int said = 0;
+                if (said < 60) { ++said; std::fprintf(stderr, "edenvk: %s writes image back: gpu %llx cpu %llx-%llx %ux%ux%u fmt %u levels %u layers %u guest %llx flags %x\n", "garbage collector",
+                    (unsigned long long)image.gpu_addr, (unsigned long long)image.cpu_addr, (unsigned long long)image.cpu_addr_end, image.info.size.width,
+                    image.info.size.height, image.info.size.depth, (unsigned)image.info.format, image.info.resources.levels, image.info.resources.layers,
+                    (unsigned long long)image.guest_size_bytes, (unsigned)image.flags); }
+            }
             auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes);
             const auto copies = FullDownloadCopies(image.info);
             image.DownloadMemory(map, copies);
@@ -593,10 +604,41 @@ FramebufferId TextureCache<P>::GetFramebufferId(const RenderTargets& key) {
     return framebuffer_id;
 }
 
+// (starfox) GPU-owned images (see WriteMemory) are never written back to guest memory. They ignore CPU writes, so they
+// outlive the guest memory they came from: Star Fox frees its 64^3 LUT's 2 MB heap block, the heap keeps free-list
+// links in it, and a later flush (DownloadMemory / GC / async) swizzled the stale LUT over them -> the game's TLSF free()
+// crashed in F_13B95E60 on RGBA16F data (VM 102, ~90% of runs at the cockpit scene; desktop timing never hit it).
+// The CPU never reads these images. SWR_EVK_GPU_OWNED_WB=1 = write them back as before
+static int SwrOwnedMode() {
+    // =lut (3): only 64x64x64 3D images (the grading LUTs), so other GPU-written 3D volumes (the froxel light volumes)
+    // still take CPU/DMA writes such as their per-frame clears
+    static const int owned = [] { const char* e = std::getenv("SWR_EVK_GPU_OWNED"); return !e ? 1 : !std::strcmp(e, "all") ? 2 : !std::strcmp(e, "lut") ? 3 : std::atoi(e) ? 1 : 0; }();
+    return owned;
+}
+static bool SwrOwnedImage(const ImageBase& image, int owned) {
+    if (owned == 2) return true;
+    if (image.info.type != ImageType::e3D) return false;
+    return owned != 3 || (image.info.size.width == 64 && image.info.size.height == 64 && image.info.size.depth == 64);
+}
+static bool SwrNoWriteBack(const ImageBase& image) {
+    static const bool wb = std::getenv("SWR_EVK_GPU_OWNED_WB") != nullptr;
+    const int owned = SwrOwnedMode();
+    return !wb && owned && SwrOwnedImage(image, owned);
+}
+
 template <class P>
 void TextureCache<P>::WriteMemory(DAddr cpu_addr, size_t size) {
-    ForEachImageInRegion(cpu_addr, size, [this](ImageId image_id, Image& image) {
+    // (starfox) GPU-owned images: Star Fox bakes its 64^3 grading LUTs with boot computes, then CPU writes reported on
+    // the same pages (page-granular tracking, other data there) made Eden re-upload guest memory (zeros) over them at
+    // presents 2, 10, 76... and the game graded every pixel to black. A GPU-modified 3D image now ignores CPU-write
+    // reports (sasantos/starfox-recomp: "GPU-owned after a storage write"). SWR_EVK_GPU_OWNED=all: every GPU-modified
+    // image; =0: off (Eden's behaviour)
+    const int owned = SwrOwnedMode();
+    ForEachImageInRegion(cpu_addr, size, [this, owned](ImageId image_id, Image& image) {
         if (True(image.flags & ImageFlagBits::CpuModified)) {
+            return;
+        }
+        if (owned && True(image.flags & ImageFlagBits::GpuModified) && SwrOwnedImage(image, owned)) {
             return;
         }
         image.flags |= ImageFlagBits::CpuModified;
@@ -609,6 +651,9 @@ void TextureCache<P>::WriteMemory(DAddr cpu_addr, size_t size) {
 template <class P>
 bool TextureCache<P>::IsDownloadable(const ImageBase& image) const noexcept {
     if (!image.IsSafeGpuCopy()) {
+        return false;
+    }
+    if (SwrNoWriteBack(image)) {
         return false;
     }
     if (image.info.num_samples == 1) {
@@ -639,7 +684,14 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
     });
     for (const ImageId image_id : images) {
         Image& image = slot_images[image_id];
-        auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes);
+        if (std::getenv("SWR_EVK_FLUSH_LOG")) {   // (starfox, debug) a whole image written back to guest memory
+                static int said = 0;
+                if (said < 60) { ++said; std::fprintf(stderr, "edenvk: %s writes image back: gpu %llx cpu %llx-%llx %ux%ux%u fmt %u levels %u layers %u guest %llx flags %x\n", "flush (DownloadMemory)",
+                    (unsigned long long)image.gpu_addr, (unsigned long long)image.cpu_addr, (unsigned long long)image.cpu_addr_end, image.info.size.width,
+                    image.info.size.height, image.info.size.depth, (unsigned)image.info.format, image.info.resources.levels, image.info.resources.layers,
+                    (unsigned long long)image.guest_size_bytes, (unsigned)image.flags); }
+            }
+            auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes);
         const auto copies = FullDownloadCopies(image.info);
         image.DownloadMemory(map, copies);
         runtime.Finish();
@@ -669,6 +721,14 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
             image_view.flags |= ImageViewFlagBits::PreemtiveDownload;
         }
         area->preemtive &= image.info.forced_flushed;
+        if (!image.info.forced_flushed && std::getenv("SWR_EVK_FLUSH_LOG")) {   // (starfox, debug) what turns write-backs on
+            static int said = 0;
+            if (said < 40) { ++said; std::fprintf(stderr, "edenvk: flush area %llx+%llx marks image gpu %llx cpu %llx-%llx %ux%ux%u fmt %u levels %u layers %u guest %llx\n",
+                (unsigned long long)cpu_addr, (unsigned long long)size, (unsigned long long)image.gpu_addr, (unsigned long long)image.cpu_addr,
+                (unsigned long long)image.cpu_addr_end, image.info.size.width, image.info.size.height, image.info.size.depth,
+                (unsigned)image.info.format, image.info.resources.levels, image.info.resources.layers, (unsigned long long)image.guest_size_bytes);
+              if (said <= 6) { void* bt[10]; const int n = backtrace(bt, 10); backtrace_symbols_fd(bt, n, 2); } }
+        }
         image.info.forced_flushed = true;
     });
     return area;
@@ -705,6 +765,60 @@ void TextureCache<P>::UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t siz
             continue;
         }
         image.flags |= ImageFlagBits::Remapped;
+    }
+}
+
+template <class P>
+bool TextureCache<P>::SwrBlitByAddress(GPUVAddr src_addr, GPUVAddr dst_addr) {
+    if constexpr (FRAMEBUFFER_BLITS) {
+        return false;
+    } else {
+        if (!gpu_memory) {
+            return false;
+        }
+        const auto pick = [&](GPUVAddr a) {
+            ImageId best{};
+            u64 best_tick = 0;
+            bool found = false;
+            ForEachImageInRegionGPU(gpu_memory->GetID(), a, 1, [&](ImageId id, Image& im) {
+                if (im.gpu_addr != a || im.info.num_samples != 1 || im.info.type != ImageType::e2D) {
+                    return;
+                }
+                if (!found || im.modification_tick > best_tick) {
+                    best = id;
+                    best_tick = im.modification_tick;
+                    found = true;
+                }
+            });
+            return best;
+        };
+        const ImageId src_id = pick(src_addr);
+        const ImageId dst_id = pick(dst_addr);
+        if (!src_id || !dst_id || src_id == dst_id) {
+            return false;
+        }
+        PrepareImage(src_id, false, false);
+        PrepareImage(dst_id, true, false);
+        const SubresourceRange range{.base = {.level = 0, .layer = 0}, .extent = {.levels = 1, .layers = 1}};
+        const ImageViewInfo src_info(ImageViewType::e2D, slot_images[src_id].info.format, range);
+        const ImageViewInfo dst_info(ImageViewType::e2D, slot_images[dst_id].info.format, range);
+        const auto [src_fb, src_view_id] = RenderTargetFromImage(src_id, src_info);
+        const auto [dst_fb, dst_view_id] = RenderTargetFromImage(dst_id, dst_info);
+        (void)src_fb;
+        const auto& res = Settings::values.resolution_info;
+        const auto extent = [&](ImageId id) {
+            const Image& im = slot_images[id];
+            const bool sc = True(im.flags & ImageFlagBits::Rescaled);
+            return Offset2D{.x = static_cast<s32>(sc ? res.ScaleUp(im.info.size.width) : im.info.size.width),
+                            .y = static_cast<s32>(sc ? res.ScaleUp(im.info.size.height) : im.info.size.height)};
+        };
+        const Region2D src_region{.start = {.x = 0, .y = 0}, .end = extent(src_id)};
+        const Region2D dst_region{.start = {.x = 0, .y = 0}, .end = extent(dst_id)};
+        Framebuffer* const dst_framebuffer = &slot_framebuffers[dst_fb];
+        runtime.BlitImage(dst_framebuffer, slot_image_views[dst_view_id], slot_image_views[src_view_id], dst_region,
+                          src_region, Tegra::Engines::Fermi2D::Filter::Bilinear,
+                          Tegra::Engines::Fermi2D::Operation::SrcCopy);
+        return true;
     }
 }
 
@@ -840,7 +954,10 @@ std::pair<typename P::ImageView*, bool> TextureCache<P>::TryFindFramebufferImage
     }();
 
     const auto GetImageViewForFramebuffer = [&](ImageId image_id) {
-        ImageViewInfo info{ImageViewType::e2D, view_format};
+        // (starfox, debug) with SWR_EVK_PRESENT_GVA the presented image is a render target of any format (the HDR
+        // scene is B10G11R11_FLOAT): view it in its own format so it is sampled as colour, not as RGBA8 bits
+        static const bool native = getenv("SWR_EVK_PRESENT_GVA") != nullptr;
+        ImageViewInfo info{ImageViewType::e2D, native ? slot_images[image_id].info.format : view_format};
         if (config.blending == Tegra::BlendMode::Opaque) {
             info.x_source = static_cast<u8>(SwizzleSource::R);
             info.y_source = static_cast<u8>(SwizzleSource::G);
@@ -938,6 +1055,17 @@ void TextureCache<P>::PopAsyncFlushes() {
             if (download_info.is_swizzle) {
                 const ImageBase& image = slot_images[download_info.object_id];
                 const auto copies = FullDownloadCopies(image.info);
+                if (SwrNoWriteBack(image)) {   // (starfox) GPU-owned: never back to guest memory (see SwrNoWriteBack)
+                    download_buffer.offset -= Common::AlignUp(image.unswizzled_size_bytes, 64);
+                    continue;
+                }
+                if (std::getenv("SWR_EVK_FLUSH_LOG")) {   // (starfox, debug) the image written back to guest memory
+                    static int said = 0;
+                    if (said < 40) { ++said; std::fprintf(stderr, "edenvk: write-back image gpu %llx cpu %llx %ux%ux%u fmt %u levels %u layers %u type %u tile bh %u bd %u guest %llx layer stride %x\n",
+                        (unsigned long long)image.gpu_addr, (unsigned long long)image.cpu_addr, image.info.size.width, image.info.size.height, image.info.size.depth,
+                        (unsigned)image.info.format, image.info.resources.levels, image.info.resources.layers, (unsigned)image.info.type,
+                        image.info.block.height, image.info.block.depth, (unsigned long long)image.guest_size_bytes, image.info.layer_stride); }
+                }
                 download_buffer.offset -= Common::AlignUp(image.unswizzled_size_bytes, 64);
                 std::span<u8> download_span =
                     download_buffer.mapped_span.subspan(download_buffer.offset);
@@ -1167,6 +1295,66 @@ void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) 
     const std::span<u8> mapped_span = staging.mapped_span;
     const GPUVAddr gpu_addr = image.gpu_addr;
 
+    // (starfox) colour-grading LUTs that nothing baked: Star Fox's 64^3 LUTs hold ~3 non-zero values in a million (their
+    // producer isn't emulated), and its final pass graded every pixel through them to black. Same rule as the OpenGL
+    // path (gpu_gl.c zero3d): an N x N x N 3D texture (N <= 64) with fewer than 1 in 4096 bytes set gets an identity
+    // table instead. SWR_STRICT_ZERO3D=1 turns it off
+    if (image.info.type == ImageType::e3D && image.info.size.width >= 2 && image.info.size.width <= 64 &&
+        image.info.size.height == image.info.size.width && image.info.size.depth == image.info.size.width) {
+        static const bool strict = std::getenv("SWR_STRICT_ZERO3D") != nullptr;
+        const u32 n = image.info.size.width;
+        {   // every upload of a cube-shaped 3D image from guest memory: after a GPU bake, one means it was thrown away
+            static int said3 = 0;
+            if (said3 < 16) { ++said3; std::fprintf(stderr, "edenvk: 3D image %ux%ux%u at %llx (format %u) uploaded from guest memory at present %llu%s\n", n, n,
+                                                    n, static_cast<unsigned long long>(gpu_addr), static_cast<unsigned>(image.info.format), swr_present_count,
+                                                    True(image.flags & ImageFlagBits::GpuModified) ? " (it was GPU-modified)" : ""); }
+        }
+        const PixelFormat f = image.info.format;
+        const u32 bpp = f == PixelFormat::R16G16B16A16_FLOAT ? 8 : f == PixelFormat::R32G32B32A32_FLOAT ? 16
+                      : (f == PixelFormat::B10G11R11_FLOAT || f == PixelFormat::A8B8G8R8_UNORM || f == PixelFormat::A8B8G8R8_SRGB) ? 4 : 0;
+        const size_t need = static_cast<size_t>(n) * n * n * bpp;
+        if (!strict && bpp && need <= mapped_span.size_bytes()) {
+            std::vector<u8> raw(image.guest_size_bytes);
+            gpu_memory->ReadBlock(gpu_addr, raw.data(), raw.size(), VideoCommon::CacheType::NoTextureCache);
+            size_t nz = 0;
+            const size_t lim = raw.size() / 4096;
+            for (const u8 b : raw) if (b && ++nz > lim) break;
+            if (nz <= lim) {
+                const auto half = [](float v) -> u16 {   // [0,1] floats only
+                    if (v <= 0.0f) return 0;
+                    u32 x; std::memcpy(&x, &v, 4);
+                    const s32 e = static_cast<s32>((x >> 23) & 0xFF) - 127 + 15;
+                    if (e <= 0) return 0;
+                    return static_cast<u16>((e << 10) | ((x >> 13) & 0x3FF));
+                };
+                u8* out = mapped_span.data();
+                for (u32 z = 0; z < n; ++z) for (u32 y = 0; y < n; ++y) for (u32 x = 0; x < n; ++x) {
+                    const float r = float(x) / float(n - 1), gg = float(y) / float(n - 1), b = float(z) / float(n - 1);
+                    u8* t = out + ((static_cast<size_t>(z) * n + y) * n + x) * bpp;
+                    if (f == PixelFormat::R16G16B16A16_FLOAT) {
+                        const u16 v[4]{half(r), half(gg), half(b), half(1.0f)}; std::memcpy(t, v, 8);
+                    } else if (f == PixelFormat::R32G32B32A32_FLOAT) {
+                        const float v[4]{r, gg, b, 1.0f}; std::memcpy(t, v, 16);
+                    } else if (f == PixelFormat::B10G11R11_FLOAT) {   // R 11 bits (5e6m), G 11, B 10 (5e5m)
+                        const u32 v = (u32(half(r)) >> 4) | ((u32(half(gg)) >> 4) << 11) | ((u32(half(b)) >> 5) << 22);
+                        std::memcpy(t, &v, 4);
+                    } else {
+                        t[0] = u8(r * 255.0f + 0.5f); t[1] = u8(gg * 255.0f + 0.5f); t[2] = u8(b * 255.0f + 0.5f); t[3] = 255;
+                    }
+                }
+                const std::array copies{BufferImageCopy{
+                    .buffer_offset = 0, .buffer_size = need, .buffer_row_length = n, .buffer_image_height = n,
+                    .image_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1},
+                    .image_offset = {.x = 0, .y = 0, .z = 0}, .image_extent = {.width = n, .height = n, .depth = n}}};
+                image.UploadMemory(staging, copies);
+                static int said = 0;
+                if (said < 8) { ++said; std::fprintf(stderr, "edenvk: 3D LUT %ux%ux%u at %llx (format %u) has no data: identity table instead\n",
+                                                     n, n, n, static_cast<unsigned long long>(gpu_addr), static_cast<unsigned>(f)); }
+                return;
+            }
+        }
+    }
+
     if (True(image.flags & ImageFlagBits::AcceleratedUpload)) {
         gpu_memory->ReadBlock(gpu_addr, mapped_span.data(), mapped_span.size_bytes(),
                               VideoCommon::CacheType::NoTextureCache);
@@ -1175,6 +1363,22 @@ void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) 
         return;
     }
 
+    // (starfox) a texture whose GPU range has no host memory behind it: the span came back with a null base and
+    // UnswizzleTexture crashed reading it (SIGSEGV, "nil + offset"). Skip the upload (the image stays empty) and say which one
+    if (!gpu_memory->GpuToCpuAddress(gpu_addr) || !gpu_memory->GetPointer(gpu_addr)) {
+        static int said = 0;
+        if (said < 12) {
+            ++said;
+            std::fprintf(stderr, "edenvk: texture upload skipped: gpu %llx size %llx %ux%ux%u fmt %u (%s)\n",
+                         static_cast<unsigned long long>(gpu_addr), static_cast<unsigned long long>(image.guest_size_bytes),
+                         image.info.size.width, image.info.size.height, image.info.size.depth,
+                         static_cast<unsigned>(image.info.format),
+                         gpu_memory->GpuToCpuAddress(gpu_addr) ? "mapped, no host pointer" : "not mapped");
+            std::fprintf(stderr, "edenvk:   runtime gmmu: start -> %llx, end -> %llx\n", gmmu_translate(gpu_addr),
+                         gmmu_translate(gpu_addr + image.guest_size_bytes - 1));
+        }
+        return;
+    }
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead> swizzle_data(
         *gpu_memory, gpu_addr, image.guest_size_bytes, &swizzle_data_buffer);
     if (True(image.flags & ImageFlagBits::Converted)) {
@@ -1190,12 +1394,27 @@ void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) 
 
 template <class P>
 ImageViewId TextureCache<P>::CreateImageView(const TICEntry& config) {
+    {   // (starfox) descriptors whose format is 0 (Eden: "assert texture format=0"): empty pool slots (a wrong handle,
+        // e.g. the NVN 2 c0 separate-texture tables) or a real format Eden doesn't know? Their raw words, 24 max
+        static int said = 0;
+        if (static_cast<u32>(config.format.Value()) == 0 && said < 24) {
+            ++said;
+            u32 w[8]; std::memcpy(w, &config, sizeof w);
+            std::fprintf(stderr, "edenvk: TIC with format 0: %08x %08x %08x %08x %08x %08x %08x %08x (address %llx)\n", w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
+                         static_cast<unsigned long long>(config.Address()));
+        }
+    }
     const ImageInfo info(config);
     if (info.type == ImageType::Buffer) {
         const ImageViewInfo view_info(config, 0);
         return slot_image_views.insert(runtime, info, view_info, config.Address());
     }
     const u32 layer_offset = config.BaseLayer() * info.layer_stride;
+    // (starfox) a descriptor with GPU address 0 (Star Fox's 1600x900 depth view, TIC 701253b0 00000000 00640000 ...):
+    // looking it up crashed in MemoryManager::IsContinuousRange (SIGBUS). Nothing is bound there: the null view
+    if (config.Address() == 0 || config.Address() < layer_offset) {
+        return NULL_IMAGE_VIEW_ID;
+    }
     const GPUVAddr image_gpu_addr = config.Address() - layer_offset;
     const ImageId image_id = FindOrInsertImage(info, image_gpu_addr);
     if (!image_id) {
@@ -2169,6 +2388,17 @@ void TextureCache<P>::RegisterImage(ImageId image_id) {
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
     image.flags |= ImageFlagBits::Registered;
+    {   // (starfox) SWR_EVK_IMG_LOG=1: the big images (>= 640 wide) as they are registered, to find render targets
+        static int on = -1, said = 0; if (on < 0) on = getenv("SWR_EVK_IMG_LOG") != nullptr;
+        if (on && said < 200 && image.info.size.width >= 640) {
+            ++said;
+            std::fprintf(stderr, "edenvk: image %u gpu %llx cpu %llx %ux%ux%u fmt %u type %u levels %u layers %u%s\n", image_id.index,
+                         static_cast<unsigned long long>(image.gpu_addr), static_cast<unsigned long long>(image.cpu_addr),
+                         image.info.size.width, image.info.size.height, image.info.size.depth, static_cast<unsigned>(image.info.format),
+                         static_cast<unsigned>(image.info.type), image.info.resources.levels, image.info.resources.layers,
+                         image.info.num_samples > 1 ? " msaa" : "");
+        }
+    }
     u64 tentative_size = (std::max)(image.guest_size_bytes, image.unswizzled_size_bytes);
     if ((IsPixelFormatASTC(image.info.format) &&
          True(image.flags & ImageFlagBits::AcceleratedUpload)) ||
@@ -2524,6 +2754,24 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
 
 template <class P>
 void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool invalidate) {
+    // (starfox) an image that is not (or no longer) registered has lru_index SIZE_MAX, and lru_cache.Touch below then
+    // read far outside its deque (SIGSEGV "access to 0x1e8", from VisitImageView during a draw). Skip it and say which
+    if (!slot_images.IsStored(image_id) || False(slot_images[image_id].flags & ImageFlagBits::Registered)) {
+        static int said = 0;
+        if (said < 12) {
+            ++said;
+            const bool st = slot_images.IsStored(image_id);
+            std::fprintf(stderr, "edenvk: PrepareImage skipped image %u (%s)", image_id.index,
+                         st ? "not registered" : "slot free");
+            if (st) {
+                const Image& im = slot_images[image_id];
+                std::fprintf(stderr, ": gpu %llx %ux%u fmt %u", static_cast<unsigned long long>(im.gpu_addr),
+                             im.info.size.width, im.info.size.height, static_cast<unsigned>(im.info.format));
+            }
+            std::fprintf(stderr, "\n");
+        }
+        return;
+    }
     Image& image = slot_images[image_id];
     if (invalidate) {
         image.flags &= ~(ImageFlagBits::CpuModified | ImageFlagBits::GpuModified);

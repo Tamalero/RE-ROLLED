@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstdio>
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -1420,7 +1422,21 @@ void Device::RemoveUnsuitableExtensions() {
                                        VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
 
     // VK_EXT_robustness2
-    features.robustness2.robustBufferAccess2 = VK_FALSE;
+    // (starfox) SWR_EVK_ROBUST2=1: keep robustBufferAccess2 (out-of-range buffer reads return 0, like a Maxwell/Ampere
+    // constant bank read past its bound size). Star Fox binds a 256-byte placeholder cbuf where a draw has no lights and
+    // its lit-material shader indexes it far past the end (c8 cluster word, c10 light records): on hardware that reads 0,
+    // here the neighbouring data of Eden's fast-uniform stream buffer → garbage light counts → black objects once the
+    // light loop runs (11-17, with the sparse-predicate fix)
+    static const bool swr_r2 = std::getenv("SWR_EVK_ROBUST2") != nullptr && std::atoi(std::getenv("SWR_EVK_ROBUST2")) != 0;
+    if (!swr_r2) {
+        features.robustness2.robustBufferAccess2 = VK_FALSE;
+    } else if (features.robustness2.robustBufferAccess2) {
+        features.features.robustBufferAccess = VK_TRUE;
+        LOG_INFO(Render_Vulkan, "robustBufferAccess2 enabled (SWR_EVK_ROBUST2)");
+        std::fprintf(stderr, "edenvk: robustBufferAccess2 on\n");
+    } else {
+        std::fprintf(stderr, "edenvk: robustBufferAccess2 requested but not supported\n");
+    }
     features.robustness2.robustImageAccess2 = VK_FALSE;
     extensions.robustness_2 = features.robustness2.nullDescriptor;
 

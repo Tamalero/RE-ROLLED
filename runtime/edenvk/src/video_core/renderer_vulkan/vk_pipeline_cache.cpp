@@ -5,6 +5,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <cstddef>
 #include <fstream>
 #include <iostream>
@@ -881,6 +884,18 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         const std::vector<u32> code{EmitSPIRV(profile, runtime_info, program, binding)};
         device.SaveShader(code);
         modules[stage_index] = BuildShader(device, code);
+        {   // (starfox) SWR_EVK_SPV_DUMP=1: every graphics stage's SPIR-V to evkspv/<hash>_<stage>.spv in the cwd
+            static const bool spv_dump = std::getenv("SWR_EVK_SPV_DUMP") != nullptr;
+            if (spv_dump) {
+                static constexpr std::array sn{"vs", "tcs", "tes", "gs", "fs"};
+                std::filesystem::create_directories("evkspv");
+                const std::string fn = fmt::format("evkspv/{:016x}_{}.spv", key.unique_hashes[index], sn[stage_index]);
+                if (std::FILE* f = std::fopen(fn.c_str(), "wb")) {
+                    std::fwrite(code.data(), sizeof(u32), code.size(), f);
+                    std::fclose(f);
+                }
+            }
+        }
 
         // Text log + .spv dump. Text log is gated by gpu_log_level != Off; .spv dump
         // is independent and gated only by gpu_log_shader_dumps.

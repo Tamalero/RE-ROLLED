@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -5,6 +7,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <optional>
+#include <string>
+#include <fmt/format.h>
 
 #include <boost/container/flat_set.hpp>
 #include <boost/container/small_vector.hpp>
@@ -369,6 +373,24 @@ std::optional<StorageBufferAddr> Track(const IR::Value& value, const Bias* bias)
     return BreadthFirstSearch(value, pred);
 }
 
+/// (starfox, debug) the IR chain that makes a value, 6 levels: what address shapes the lowered Switch 2 programs use
+std::string SwrChain(const IR::Value& v, int depth) {
+    if (v.IsEmpty()) return "?";
+    if (v.IsImmediate()) {
+        switch (v.Type()) {
+        case IR::Type::U32: return fmt::format("#{:x}", v.U32());
+        case IR::Type::U64: return fmt::format("#{:x}", v.U64());
+        default: return "#imm";
+        }
+    }
+    const IR::Inst* in = v.InstRecursive();
+    std::string out{IR::NameOf(in->GetOpcode())};
+    if (depth >= 6) return out;
+    out += "(";
+    for (size_t i = 0; i < in->NumArgs(); ++i) { if (i) out += ","; out += SwrChain(in->Arg(i), depth + 1); }
+    return out + ")";
+}
+
 /// Collects the storage buffer used by a global memory instruction and the instruction itself
 void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info) {
     // NVN puts storage buffers in a specific range, we have to bias towards these addresses to
@@ -381,8 +403,15 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info) 
     };
     // Track the low address of the instruction
     const std::optional<LowAddrInfo> low_addr_info{TrackLowAddress(&inst)};
+    static int swr_said = 0;   // (starfox, debug) SWR_EVK_SSBO_LOG=1: what storage-buffer tracking finds in Switch 2 programs
+    static const bool swr_log = std::getenv("SWR_EVK_SSBO_LOG") != nullptr;
     if (!low_addr_info) {
         // Failed to track the low address, use NVN fallbacks
+        if (swr_log && swr_said < 400) {
+            ++swr_said;
+            std::fprintf(stderr, "edenvk: ssbo: low address untracked (%s, %s) addr = %s\n", IsGlobalMemoryWrite(inst) ? "write" : "read",
+                         std::string(IR::NameOf(inst.GetOpcode())).c_str(), SwrChain(inst.Arg(0), 0).c_str());
+        }
         return;
     }
     // First try to find storage buffers in the NVN address
@@ -394,11 +423,13 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info) 
         if (!storage_buffer) {
             // If that also fails, use NVN fallbacks
             LOG_WARNING(Shader, "Storage buffer failed to track, using global memory fallbacks");
+            if (swr_log && swr_said < 400) { ++swr_said; std::fprintf(stderr, "edenvk: ssbo: base not from a constant buffer (%s)\n", IsGlobalMemoryWrite(inst) ? "write" : "read"); }
             return;
         }
         LOG_WARNING(Shader, "Storage buffer tracked without bias, index {} offset {}",
                     storage_buffer->index, storage_buffer->offset);
     }
+    if (swr_log && swr_said < 400) { ++swr_said; std::fprintf(stderr, "edenvk: ssbo: tracked c%u[0x%x] (%s)\n", storage_buffer->index, storage_buffer->offset, IsGlobalMemoryWrite(inst) ? "write" : "read"); }
     // Collect storage buffer and the instruction
     if (IsGlobalMemoryWrite(inst)) {
         info.writes.insert(*storage_buffer);

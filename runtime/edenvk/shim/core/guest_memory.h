@@ -12,6 +12,8 @@
 #include "common/assert.h"
 #include "common/scratch_buffer.h"
 
+extern "C" void swr_heaptrace(void*, int, unsigned long long, unsigned long long, unsigned long long, unsigned long long, unsigned long long, unsigned long long);   // runtime kernel.c (starfox debug)
+
 namespace Core::Memory {
 
 enum GuestMemoryFlags : u32 {
@@ -211,9 +213,18 @@ public:
                     this->m_memory->WriteBlockUnsafe(this->m_addr, this->data(),
                                                      this->size_bytes());
                 }
-            } else if constexpr ((FLAGS & GuestMemoryFlags::Safe) ||
-                                 (FLAGS & GuestMemoryFlags::Cached)) {
-                this->m_memory->InvalidateRegion(this->m_addr, this->size_bytes());
+            } else {
+                // (starfox, debug) SWR_HEAPTRACE: GPU-side writes that went straight into guest memory (in place)
+                if (this->size_bytes() >= 0x100) {
+                    unsigned long long cpu = 0;
+                    if constexpr (requires { this->m_memory->GpuToCpuAddress(this->m_addr); }) {
+                        if (const auto c = this->m_memory->GpuToCpuAddress(this->m_addr)) cpu = *c;
+                    }
+                    swr_heaptrace(nullptr, 'S', this->m_addr, cpu, this->size_bytes(), 0, 0, 0);
+                }
+                if constexpr ((FLAGS & GuestMemoryFlags::Safe) || (FLAGS & GuestMemoryFlags::Cached)) {
+                    this->m_memory->InvalidateRegion(this->m_addr, this->size_bytes());
+                }
             }
         }
     }

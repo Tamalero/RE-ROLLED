@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <bit>
+#include <cstdlib>
 #include <tuple>
 #include <utility>
 
@@ -490,6 +491,17 @@ void EmitSetFragColor(EmitContext& ctx, u32 index, u32 component, Id value) {
     const Id component_id{ctx.Const(component)};
     const AttributeType type{ctx.runtime_info.color_output_types[index]};
     if (type == AttributeType::Float) {
+        // (starfox) SWR_EVK_NAN_GUARD=1: NaN -> 0, +-inf -> +-65504 (max half) in float colour outputs. Star Fox's
+        // heavy fleet/explosion frames went white: the HDR scene is fine, but one non-finite pixel through the motion
+        // blur (it reads the scene's velocity target) gets spread over the whole bloom chain and the final combine
+        static const bool guard = std::getenv("SWR_EVK_NAN_GUARD") != nullptr;
+        if (guard) {
+            const Id is_nan{ctx.OpIsNan(ctx.U1, value)};
+            const Id is_inf{ctx.OpIsInf(ctx.U1, value)};
+            const Id neg{ctx.OpFOrdLessThan(ctx.U1, value, ctx.f32_zero_value)};
+            const Id big{ctx.OpSelect(ctx.F32[1], neg, ctx.Const(-65504.0f), ctx.Const(65504.0f))};
+            value = ctx.OpSelect(ctx.F32[1], is_nan, ctx.f32_zero_value, ctx.OpSelect(ctx.F32[1], is_inf, big, value));
+        }
         const Id pointer{ctx.OpAccessChain(ctx.output_f32, ctx.frag_color.at(index), component_id)};
         ctx.OpStore(pointer, value);
     } else if (type == AttributeType::UnsignedInt) {
