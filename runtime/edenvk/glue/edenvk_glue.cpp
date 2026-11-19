@@ -98,6 +98,7 @@ void Core::SwrDeviceWritten(DAddr a, size_t n) { edenvk_dirty_self(a, n); }
 
 // (starfox) Switch 2 descriptors: ignore Maxwell's layer-base bits (textures/texture.h BaseLayer), unless SWR_EVK_TIC_BASELAYER=1
 extern "C" int swr_tic_no_base_layer = 0;
+extern "C" int swr_gob_alt = 0;   // (starfox) Switch 2 GOB layout for CPU-side (un)swizzles, read by textures/decoders.cpp
 
 namespace {
 
@@ -179,6 +180,8 @@ int edenvk_start(int type, void* display, void* surface, u32 w, u32 h) {
             extern u64 g_title_id;
             swr_tic_no_base_layer = (g_title_id >> 56) == 0x04 && !getenv("SWR_EVK_TIC_BASELAYER");
             if (swr_tic_no_base_layer) logf_(1, "vulkan: Switch 2 texture descriptors: base layer bits ignored\n");
+            swr_gob_alt = (g_title_id >> 56) == 0x04;
+            if (swr_gob_alt) logf_(1, "vulkan: Switch 2 GOB layout for block-linear textures (SWR_EVK_GOB_ALT=0 = Maxwell layout)\n");
         }
         Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
         Settings::values.use_asynchronous_gpu_emulation.SetValue(false);

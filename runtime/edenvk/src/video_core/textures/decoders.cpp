@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <span>
 
@@ -15,6 +16,8 @@
 #include "common/div_ceil.h"
 #include "video_core/gpu.h"
 #include "video_core/textures/decoders.h"
+
+extern "C" int swr_gob_alt;   // (starfox) set by the glue for Switch 2 titles (edenvk_glue.cpp)
 
 namespace Tegra::Texture {
 namespace {
@@ -36,8 +39,8 @@ void incrpdep(u32& value) {
     value = ((value | ~mask) + swizzled_incr) & mask;
 }
 
-template <bool TO_LINEAR, u32 BYTES_PER_PIXEL>
-void SwizzleImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32 height, u32 depth,
+template <bool TO_LINEAR, u32 BYTES_PER_PIXEL, u32 XB, u32 YB>
+void SwizzleImplM(std::span<u8> output, std::span<const u8> input, u32 width, u32 height, u32 depth,
                  u32 block_height, u32 block_depth, u32 stride) {
     // The origin of the transformation can be configured here, leave it as zero as the current API
     // doesn't expose it.
@@ -64,15 +67,15 @@ void SwizzleImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32
                              ((z & block_depth_mask) << (GOB_SIZE_SHIFT + block_height));
         for (u32 line = 0; line < height; ++line) {
             const u32 y = line + origin_y;
-            const u32 swizzled_y = pdep<SWIZZLE_Y_BITS>(y);
+            const u32 swizzled_y = pdep<YB>(y);
 
             const u32 block_y = y >> GOB_SIZE_Y_SHIFT;
             const u32 offset_y = (block_y >> block_height) * block_size +
                                  ((block_y & block_height_mask) << GOB_SIZE_SHIFT);
 
-            u32 swizzled_x = pdep<SWIZZLE_X_BITS>(origin_x * BYTES_PER_PIXEL);
+            u32 swizzled_x = pdep<XB>(origin_x * BYTES_PER_PIXEL);
             for (u32 column = 0; column < width;
-                 ++column, incrpdep<SWIZZLE_X_BITS, BYTES_PER_PIXEL>(swizzled_x)) {
+                 ++column, incrpdep<XB, BYTES_PER_PIXEL>(swizzled_x)) {
                 const u32 x = (column + origin_x) * BYTES_PER_PIXEL;
                 const u32 offset_x = (x >> GOB_SIZE_X_SHIFT) << x_shift;
 
@@ -91,8 +94,8 @@ void SwizzleImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32
     }
 }
 
-template <bool TO_LINEAR, u32 BYTES_PER_PIXEL>
-void SwizzleSubrectImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32 height,
+template <bool TO_LINEAR, u32 BYTES_PER_PIXEL, u32 XB, u32 YB>
+void SwizzleSubrectImplM(std::span<u8> output, std::span<const u8> input, u32 width, u32 height,
                         u32 depth, u32 origin_x, u32 origin_y, u32 extent_x, u32 num_lines,
                         u32 block_height, u32 block_depth, u32 pitch_linear) {
     // The origin of the transformation can be configured here, leave it as zero as the current API
@@ -123,15 +126,15 @@ void SwizzleSubrectImpl(std::span<u8> output, std::span<const u8> input, u32 wid
         const u32 lines_in_y = (std::min)(unprocessed_lines, extent_y);
         for (u32 line = 0; line < lines_in_y; ++line) {
             const u32 y = line + origin_y;
-            const u32 swizzled_y = pdep<SWIZZLE_Y_BITS>(y);
+            const u32 swizzled_y = pdep<YB>(y);
 
             const u32 block_y = y >> GOB_SIZE_Y_SHIFT;
             const u32 offset_y = (block_y >> block_height) * block_size +
                                  ((block_y & block_height_mask) << GOB_SIZE_SHIFT);
 
-            u32 swizzled_x = pdep<SWIZZLE_X_BITS>(origin_x * BYTES_PER_PIXEL);
+            u32 swizzled_x = pdep<XB>(origin_x * BYTES_PER_PIXEL);
             for (u32 column = 0; column < extent_x;
-                 ++column, incrpdep<SWIZZLE_X_BITS, BYTES_PER_PIXEL>(swizzled_x)) {
+                 ++column, incrpdep<XB, BYTES_PER_PIXEL>(swizzled_x)) {
                 const u32 x = (column + origin_x) * BYTES_PER_PIXEL;
                 const u32 offset_x = (x >> GOB_SIZE_X_SHIFT) << x_shift;
 
@@ -152,6 +155,35 @@ void SwizzleSubrectImpl(std::span<u8> output, std::span<const u8> input, u32 wid
             return;
         }
     }
+}
+
+// (starfox) Switch 2 GOB layout (default for Switch 2 titles, SWR_EVK_GOB_ALT=0 = off): Star Fox's (Switch 2) textures use a GOB whose 64-byte quarter is 16 bytes x 4 rows
+// instead of Maxwell's 32 bytes x 2 rows: address bit 5 = row bit 1, bit 6 = byte-x bit 4 (Maxwell: the other way
+// round). Read with the Maxwell layout, neighbouring 4x4 BC blocks come out shuffled (Pepper's checkered trims).
+constexpr u32 SWIZZLE_X_BITS_ALT = 0b101001111;
+constexpr u32 SWIZZLE_Y_BITS_ALT = 0b010110000;
+bool SwrGobAlt() {   // default: on for Switch 2 titles (glue sets swr_gob_alt); SWR_EVK_GOB_ALT=0/1 overrides
+    static const int env = [] { const char* e = std::getenv("SWR_EVK_GOB_ALT"); return (e && *e) ? (*e != '0' ? 1 : 0) : -1; }();
+    return env >= 0 ? env == 1 : swr_gob_alt != 0;
+}
+
+template <bool TO_LINEAR, u32 BYTES_PER_PIXEL>
+void SwizzleImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32 height, u32 depth,
+                 u32 block_height, u32 block_depth, u32 stride) {
+    if (SwrGobAlt())
+        SwizzleImplM<TO_LINEAR, BYTES_PER_PIXEL, SWIZZLE_X_BITS_ALT, SWIZZLE_Y_BITS_ALT>(output, input, width, height, depth, block_height, block_depth, stride);
+    else
+        SwizzleImplM<TO_LINEAR, BYTES_PER_PIXEL, SWIZZLE_X_BITS, SWIZZLE_Y_BITS>(output, input, width, height, depth, block_height, block_depth, stride);
+}
+
+template <bool TO_LINEAR, u32 BYTES_PER_PIXEL>
+void SwizzleSubrectImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32 height,
+                        u32 depth, u32 origin_x, u32 origin_y, u32 extent_x, u32 num_lines,
+                        u32 block_height, u32 block_depth, u32 pitch_linear) {
+    if (SwrGobAlt())
+        SwizzleSubrectImplM<TO_LINEAR, BYTES_PER_PIXEL, SWIZZLE_X_BITS_ALT, SWIZZLE_Y_BITS_ALT>(output, input, width, height, depth, origin_x, origin_y, extent_x, num_lines, block_height, block_depth, pitch_linear);
+    else
+        SwizzleSubrectImplM<TO_LINEAR, BYTES_PER_PIXEL, SWIZZLE_X_BITS, SWIZZLE_Y_BITS>(output, input, width, height, depth, origin_x, origin_y, extent_x, num_lines, block_height, block_depth, pitch_linear);
 }
 
 template <bool TO_LINEAR>

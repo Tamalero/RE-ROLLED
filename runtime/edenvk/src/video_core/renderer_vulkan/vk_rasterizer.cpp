@@ -403,6 +403,44 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
 
 void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
     swr_draws++;
+    // (starfox, debug) SWR_EVK_PICK=x:y[,x:y...] (render-target pixels): during traced frames (SWR_EVK_TRACE), read
+    // those pixels of every bound block-linear colour target before and after each draw and log "T pick" when they
+    // change: which draw paints a given pixel (Pepper's trim). Slow: two GPU syncs per draw, use on one frame only.
+    static std::vector<std::pair<u32, u32>> swr_pick_pts;
+    static const bool swr_pick = [] {
+        if (const char* e = std::getenv("SWR_EVK_PICK")) while (*e) {
+            unsigned x = 0, y = 0; int used = 0;
+            if (std::sscanf(e, "%u:%u%n", &x, &y, &used) < 2 || !used) break;
+            swr_pick_pts.emplace_back(x, y); e += used; if (*e == ',') ++e; else break;
+        }
+        return !swr_pick_pts.empty();
+    }();
+    auto swr_pick_read = [this](std::vector<std::array<u8, 16>>& out) {
+        out.clear();
+        const auto& r = maxwell3d->regs;
+        for (u32 i = 0; i < r.rt_control.count && i < 8; ++i) {
+            const auto& rt = r.rt[r.rt_control.Map(i)];
+            const auto pf = VideoCore::Surface::PixelFormatFromRenderTargetFormat(rt.format);
+            const u32 bpp = std::min<u32>(VideoCore::Surface::BytesPerBlock(pf), 16);
+            for (const auto& [x, y] : swr_pick_pts) {
+                std::array<u8, 16> v{};
+                if (rt.Address() && !rt.tile_mode.is_pitch_linear && x < rt.width && y < rt.height && bpp) {
+                    const u32 bh = rt.tile_mode.block_height, rows = 8u << bh;
+                    const u32 gobs_w = (rt.width * bpp + 63) / 64, xb = x * bpp;
+                    const u64 off = (u64{y / rows} * gobs_w + xb / 64) * (512ull << bh) + u64{(y % rows) / 8} * 512 +
+                                    ((xb % 64) / 32) * 256 + ((y % 8) / 2) * 64 + ((xb % 32) / 16) * 32 + (y % 2) * 16 + (xb % 16);
+                    const GPUVAddr a = rt.Address() + off;
+                    if (const auto c = gpu_memory->GpuToCpuAddress(a & ~GPUVAddr{511})) FlushRegion(*c, 512, VideoCommon::CacheType::All);
+                    gpu_memory->ReadBlockUnsafe(a, v.data(), bpp);
+                    v[15] = static_cast<u8>(bpp);
+                }
+                out.push_back(v);
+            }
+        }
+    };
+    std::vector<std::array<u8, 16>> swr_pick_before, swr_pick_after;
+    const bool swr_picking = swr_pick && ::swr_trace_on;
+    if (swr_picking) swr_pick_read(swr_pick_before);
     PrepareDraw(is_indexed, [this, is_indexed, instance_count] {
         const auto& draw_state = maxwell3d->draw_manager.draw_state;
         const u32 num_instances{instance_count};
@@ -433,6 +471,23 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
                 is_indexed ? "vkCmdDrawIndexed" : "vkCmdDraw", params, VK_SUCCESS);
         }
     });
+    if (swr_picking) {
+        swr_pick_read(swr_pick_after);
+        const auto& r = maxwell3d->regs;
+        const size_t np = swr_pick_pts.size();
+        for (size_t k = 0; k < swr_pick_after.size() && k < swr_pick_before.size(); ++k) {
+            if (swr_pick_after[k] == swr_pick_before[k]) continue;
+            const u32 i = static_cast<u32>(k / np);
+            const auto& [x, y] = swr_pick_pts[k % np];
+            const u32 bpp = swr_pick_after[k][15];
+            std::fprintf(stderr, "T pick draw %llu rt%u=%llx (%u,%u):", (unsigned long long)swr_draws.load(), i,
+                         (unsigned long long)r.rt[r.rt_control.Map(i)].Address(), x, y);
+            for (u32 b = 0; b < bpp; ++b) std::fprintf(stderr, "%02x", swr_pick_before[k][b]);
+            std::fprintf(stderr, " -> ");
+            for (u32 b = 0; b < bpp; ++b) std::fprintf(stderr, "%02x", swr_pick_after[k][b]);
+            std::fprintf(stderr, "\n");
+        }
+    }
 }
 
 void RasterizerVulkan::DrawIndirect() {
