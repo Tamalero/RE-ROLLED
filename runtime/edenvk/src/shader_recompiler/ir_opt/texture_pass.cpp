@@ -546,26 +546,58 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                 std::optional<ConstBufferAddr> found;
                 std::vector<ConstBufferAddr> cands;
                 int others = 0;
-                const std::function<void(const IR::Value&, int)> search = [&](const IR::Value& v, int depth) {
+                // (starfox) SWR_EVK_BINDLESS_OR_PHI=1: also look through Phi(c2[t], x) | c2[s] (the OR outside the merge, Star Fox's
+                // effect FS samples its fog volume that way): search the merge for the texture word, the cbuf operand of the OR
+                // is the sampler word. Without it the search stops at the OR and the 3D fetch falls back to c<bound>[0]
+                static const bool or_phi = std::getenv("SWR_EVK_BINDLESS_OR_PHI") != nullptr;
+                const std::function<void(const IR::Value&, int, const ConstBufferAddr*)> search = [&](const IR::Value& v, int depth, const ConstBufferAddr* or_with) {
                     static const bool full = std::getenv("SWR_EVK_BINDLESS_DUMP") != nullptr;   // dump: walk every input
                     if ((!full && found && found->has_secondary) || depth > 10 || v.IsImmediate() || v.IsEmpty()) return;
                     const IR::Inst* in = v.InstRecursive();
                     if (std::find(seen.begin(), seen.end(), in) != seen.end()) return;
                     seen.push_back(in);
                     if (in->GetOpcode() == IR::Opcode::Phi) {
-                        for (size_t i = 0; i < in->NumArgs(); ++i) search(in->Arg(i), depth + 1);
+                        for (size_t i = 0; i < in->NumArgs(); ++i) search(in->Arg(i), depth + 1, or_with);
                         return;
+                    }
+                    if (or_phi && !or_with && in->GetOpcode() == IR::Opcode::BitwiseOr32) {
+                        for (size_t s = 0; s < 2; ++s) {
+                            const std::optional<ConstBufferAddr> c{TrackCached(in->Arg(s), env, host_info, block)};
+                            if (c && !c->has_secondary && c->count <= 1 && !TrackCached(in->Arg(1 - s), env, host_info, block)) {
+                                search(in->Arg(1 - s), depth + 1, &*c);
+                                return;
+                            }
+                        }
                     }
                     // only handles from the bound texture-handle buffer (c2 for Star Fox), so a data value from another
                     // buffer (c6[0x3cc] in run texD) isn't taken for one; a texture+sampler pair is preferred
-                    if (const auto a = TryGetConstBuffer(in, env, host_info, block)) {
+                    if (auto a = TryGetConstBuffer(in, env, host_info, block)) {
+                        if (or_with) {   // pair it with the OR's cbuf word (same ordering rule as TryGetConstBuffer)
+                            if (a->has_secondary || a->count > 1) { ++others; return; }
+                            ConstBufferAddr lhs = *a, rhs = *or_with;
+                            if (lhs.shift_left > 0 || lhs.index > rhs.index || lhs.offset > rhs.offset) std::swap(lhs, rhs);
+                            a = ConstBufferAddr{.index = lhs.index, .offset = lhs.offset, .shift_left = lhs.shift_left,
+                                                .secondary_index = rhs.index, .secondary_offset = rhs.offset,
+                                                .secondary_shift_left = rhs.shift_left, .dynamic_offset = {}, .count = 1, .has_secondary = true};
+                        }
                         cands.push_back(*a);
                         if (a->index == env.TextureBoundBuffer() && (a->has_secondary || !found)) found = a;
                     } else {
                         ++others;
                     }
                 };
-                search(inst.Arg(0), 0);
+                search(inst.Arg(0), 0, nullptr);
+                if (or_phi) {   // what the search saw, for every untraced handle (the OR-through-merge hunt)
+                    static int no = 0;
+                    if (no < 200) {
+                        ++no;
+                        std::string o;
+                        for (const auto& c : cands) o += fmt::format(" c{}[{:#x}]{}", c.index, c.offset, c.has_secondary ? fmt::format("|c{}[{:#x}]", c.secondary_index, c.secondary_offset) : std::string{});
+                        std::fprintf(stderr, "edenvk: or-phi search: %s type %u stage %d root %s, cands:%s, others %d\n",
+                                     std::string(IR::NameOf(inst.GetOpcode())).c_str(), static_cast<u32>(inst.Flags<IR::TextureInstInfo>().type.Value()),
+                                     static_cast<int>(env.ShaderStage()), std::string(IR::NameOf(inst.Arg(0).IsImmediate() ? IR::Opcode::Void : inst.Arg(0).InstRecursive()->GetOpcode())).c_str(), o.c_str(), others);
+                    }
+                }
                 {   // SWR_EVK_BINDLESS_DUMP: every candidate behind the merges (one real handle, or several chosen at run time?)
                     static const bool dump = std::getenv("SWR_EVK_BINDLESS_DUMP") != nullptr; static int nc = 0;
                     if (dump && nc < 40) {
@@ -591,7 +623,12 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                 // SWR_EVK_BINDLESS_ONE_OFFS=hex[,hex]: only candidates at these c<bound> offsets
                 static const std::vector<u32> one_offs = [] { std::vector<u32> v; if (const char* e = std::getenv("SWR_EVK_BINDLESS_ONE_OFFS")) { while (*e) { char* q; v.push_back(static_cast<u32>(std::strtoul(e, &q, 16))); if (q == e) break; e = q; if (*e == ',') ++e; } } return v; }();
                 const bool off_ok = one_offs.empty() || (found && std::find(one_offs.begin(), one_offs.end(), found->offset) != one_offs.end());
-                if (found && one_new && off_ok && cands.size() == 1 && one_n++ < one_max) {
+                // (starfox) SWR_EVK_BINDLESS_ONE_3D=1: the one-candidate rule for 3D textures only. Star Fox's effect shaders fetch
+                // their fog/scattering volume through Phi(c2[0x220]|c2[0x5c0], x); the c<bound>[0] fallback is a 2D null texture
+                // under a 3D fetch, garbage out (the white-out when the enemy fleet appears). 2D sites stay as they are
+                static const bool one_3d = std::getenv("SWR_EVK_BINDLESS_ONE_3D") != nullptr;
+                const bool is_3d = inst.Flags<IR::TextureInstInfo>().type.Value() == TextureType::Color3D;
+                if (found && (one_new || (one_3d && is_3d)) && off_ok && cands.size() == 1 && one_n++ < one_max) {
                     // SWR_EVK_BINDLESS_ONE_ADJ=<signed bytes>: shift the picked texture word (11-18 test: the lit FS's
                     // screen-space mask is c2[0x210] = the AO output, the search reports c2[0x220])
                     static const int adj = [] { const char* e = std::getenv("SWR_EVK_BINDLESS_ONE_ADJ"); return e ? std::atoi(e) : 0; }();

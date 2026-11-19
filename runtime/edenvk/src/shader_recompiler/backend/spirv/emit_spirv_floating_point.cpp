@@ -1,3 +1,4 @@
+#include <cstdlib>
 // SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
@@ -84,8 +85,16 @@ Id EmitFPFma64(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c) {
     return Decorate(ctx, inst, ctx.OpFma(ctx.F64[1], a, b, c));
 }
 
+// (starfox) SWR_EVK_FMNMX_NAN=1: FMNMX as NMax/NMin, which return the non-NaN operand like the hardware does. With
+// FMax/FMin (undefined for NaN) a NaN colour in Star Fox's effect shaders went through `max(x,0)` and `min(x,65000)` as
+// 65000 (the white-outs when the enemy fleet's engines appear) where the console gives 0
+static bool SwrFmnmxNan() {
+    static const bool on = [] { const char* e = std::getenv("SWR_EVK_FMNMX_NAN"); return e && *e && *e != '0'; }();
+    return on;
+}
+
 Id EmitFPMax32(EmitContext& ctx, Id a, Id b) {
-    return ctx.OpFMax(ctx.F32[1], a, b);
+    return SwrFmnmxNan() ? ctx.OpNMax(ctx.F32[1], a, b) : ctx.OpFMax(ctx.F32[1], a, b);
 }
 
 Id EmitFPMax64(EmitContext& ctx, Id a, Id b) {
@@ -93,7 +102,7 @@ Id EmitFPMax64(EmitContext& ctx, Id a, Id b) {
 }
 
 Id EmitFPMin32(EmitContext& ctx, Id a, Id b) {
-    return ctx.OpFMin(ctx.F32[1], a, b);
+    return SwrFmnmxNan() ? ctx.OpNMin(ctx.F32[1], a, b) : ctx.OpFMin(ctx.F32[1], a, b);
 }
 
 Id EmitFPMin64(EmitContext& ctx, Id a, Id b) {

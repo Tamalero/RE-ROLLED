@@ -347,6 +347,26 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
                          is_indexed ? ds.index_buffer.count : ds.vertex_buffer.count, is_indexed ? ds.index_buffer.first : ds.vertex_buffer.first,
                          ds.base_index, ds.base_instance, ds.instance_count);
             if (is_indexed) std::fprintf(stderr, " ib %llx f%u", (unsigned long long)ds.index_buffer.StartAddress(), static_cast<u32>(ds.index_buffer.format));
+            {   // (starfox, debug) SWR_EVK_TRACE_CB=<bank>:<hex offset>[,...]: those fragment-stage constant words, as hex and
+                // float (the white-out hunt: the effect FS multiplies its colour by c6[0x3ac])
+                static std::vector<std::pair<u32, u32>> tcb;
+                static const bool tcb_init = [] {
+                    if (const char* e = std::getenv("SWR_EVK_TRACE_CB")) while (*e) {
+                        unsigned b = 0, o = 0; int used = 0;
+                        if (std::sscanf(e, "%u:%x%n", &b, &o, &used) < 2 || !used) break;
+                        tcb.emplace_back(b, o); e += used; if (*e == ',') ++e; else break;
+                    }
+                    return true;
+                }();
+                (void)tcb_init;
+                const auto& cbs = maxwell3d->state.shader_stages[4].const_buffers;
+                for (const auto& [b, o] : tcb) {
+                    u32 v = 0; float f = 0;
+                    if (b < cbs.size() && cbs[b].enabled && o + 4 <= cbs[b].size) gpu_memory->ReadBlockUnsafe(cbs[b].address + o, &v, 4);
+                    std::memcpy(&f, &v, 4);
+                    std::fprintf(stderr, " | c%u[%x]=%08x(%g)", b, o, v, f);
+                }
+            }
             {   // fragment-stage constant buffers (index:address/size) and the first words of c9/c10 (light lists)
                 const auto& cbs = maxwell3d->state.shader_stages[4].const_buffers;
                 std::fprintf(stderr, " | fcb");
@@ -406,12 +426,23 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
     // (starfox, debug) SWR_EVK_PICK=x:y[,x:y...] (render-target pixels): during traced frames (SWR_EVK_TRACE), read
     // those pixels of every bound block-linear colour target before and after each draw and log "T pick" when they
     // change: which draw paints a given pixel (Pepper's trim). Slow: two GPU syncs per draw, use on one frame only.
+    // SWR_EVK_PICK_GRID=WxH adds a WxH grid over 1600x900 (not logged per change); SWR_EVK_PICK_HOT=<v>: log a draw that
+    // makes a sampled B10G11R11 (HDR) pixel exceed v, with the first vertices of its vertex stream 0 (white-out hunt)
     static std::vector<std::pair<u32, u32>> swr_pick_pts;
+    static size_t swr_pick_nexplicit = 0;
+    static const float swr_pick_hot = [] { const char* e = std::getenv("SWR_EVK_PICK_HOT"); return e ? static_cast<float>(std::atof(e)) : 0.0f; }();
     static const bool swr_pick = [] {
         if (const char* e = std::getenv("SWR_EVK_PICK")) while (*e) {
             unsigned x = 0, y = 0; int used = 0;
             if (std::sscanf(e, "%u:%u%n", &x, &y, &used) < 2 || !used) break;
             swr_pick_pts.emplace_back(x, y); e += used; if (*e == ',') ++e; else break;
+        }
+        swr_pick_nexplicit = swr_pick_pts.size();
+        if (const char* e = std::getenv("SWR_EVK_PICK_GRID")) {
+            unsigned gw = 0, gh = 0;
+            if (std::sscanf(e, "%ux%u", &gw, &gh) == 2 && gw && gh && gw * gh <= 4096)
+                for (u32 j = 0; j < gh; ++j) for (u32 i = 0; i < gw; ++i)
+                    swr_pick_pts.emplace_back((2 * i + 1) * 1600 / (2 * gw), (2 * j + 1) * 900 / (2 * gh));
         }
         return !swr_pick_pts.empty();
     }();
@@ -441,6 +472,15 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
     std::vector<std::array<u8, 16>> swr_pick_before, swr_pick_after;
     const bool swr_picking = swr_pick && ::swr_trace_on;
     if (swr_picking) swr_pick_read(swr_pick_before);
+    // (starfox, debug) SWR_EVK_INST_ONE=1: draw instanced draws with no per-instance vertex stream ONCE (the fleet's
+    // engine trails come as 9 instances of a VS that ignores the instance id: 9 identical additive copies?)
+    static const bool swr_inst_one = std::getenv("SWR_EVK_INST_ONE") != nullptr;
+    if (swr_inst_one && instance_count > 1) {
+        bool per_instance = false;
+        for (u32 v = 0; v < Maxwell::NumVertexArrays; ++v)
+            per_instance |= maxwell3d->regs.vertex_streams[v].IsEnabled() && maxwell3d->regs.vertex_stream_instances.IsInstancingEnabled(v);
+        if (!per_instance) instance_count = 1;
+    }
     PrepareDraw(is_indexed, [this, is_indexed, instance_count] {
         const auto& draw_state = maxwell3d->draw_manager.draw_state;
         const u32 num_instances{instance_count};
@@ -475,16 +515,44 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
         swr_pick_read(swr_pick_after);
         const auto& r = maxwell3d->regs;
         const size_t np = swr_pick_pts.size();
+        auto f11 = [](u32 v) { const u32 e = (v >> 6) & 31, m = v & 63; return e == 0 ? std::ldexp(m / 64.0f, -14) : e == 31 ? 1e30f : std::ldexp(1.0f + m / 64.0f, static_cast<int>(e) - 15); };
+        auto f10 = [](u32 v) { const u32 e = (v >> 5) & 31, m = v & 31; return e == 0 ? std::ldexp(m / 32.0f, -14) : e == 31 ? 1e30f : std::ldexp(1.0f + m / 32.0f, static_cast<int>(e) - 15); };
+        auto hdr_max = [&](const std::array<u8, 16>& a) { u32 v; std::memcpy(&v, a.data(), 4); return std::max({f11(v & 0x7FF), f11((v >> 11) & 0x7FF), f10(v >> 22)}); };
+        int hot_n = 0;
         for (size_t k = 0; k < swr_pick_after.size() && k < swr_pick_before.size(); ++k) {
             if (swr_pick_after[k] == swr_pick_before[k]) continue;
             const u32 i = static_cast<u32>(k / np);
             const auto& [x, y] = swr_pick_pts[k % np];
+            if (swr_pick_hot > 0 && r.rt[r.rt_control.Map(i)].format == Tegra::RenderTargetFormat::B10G11R11_FLOAT && swr_pick_after[k][15] == 4) {
+                const float a = hdr_max(swr_pick_after[k]), b = hdr_max(swr_pick_before[k]);
+                if (a > swr_pick_hot && b <= swr_pick_hot) {
+                    if (hot_n++ < 6) std::fprintf(stderr, "T hot draw %llu rt%u (%u,%u): %.1f (was %.3f)\n", (unsigned long long)swr_draws.load(), i, x, y, a, b);
+                }
+            }
+            if ((k % np) >= swr_pick_nexplicit) continue;   // grid points: only the hot check
             const u32 bpp = swr_pick_after[k][15];
             std::fprintf(stderr, "T pick draw %llu rt%u=%llx (%u,%u):", (unsigned long long)swr_draws.load(), i,
                          (unsigned long long)r.rt[r.rt_control.Map(i)].Address(), x, y);
             for (u32 b = 0; b < bpp; ++b) std::fprintf(stderr, "%02x", swr_pick_before[k][b]);
             std::fprintf(stderr, " -> ");
             for (u32 b = 0; b < bpp; ++b) std::fprintf(stderr, "%02x", swr_pick_after[k][b]);
+            std::fprintf(stderr, "\n");
+        }
+        if (hot_n) {   // the hot draw's inputs: the first vertices of stream 0 (raw words) and the first indices
+            const auto& vs = r.vertex_streams[0];
+            const u32 stride = vs.stride.Value();
+            std::fprintf(stderr, "T hot draw %llu: %d hot points, vs0=%llx stride %u", (unsigned long long)swr_draws.load(), hot_n, (unsigned long long)vs.Address(), stride);
+            if (vs.IsEnabled() && stride && stride <= 64) {
+                u32 w[48]{}; const u32 n = std::min<u32>(48, (stride * 4) / 4);
+                gpu_memory->ReadBlockUnsafe(vs.Address(), w, n * 4);
+                for (u32 q = 0; q < n; ++q) std::fprintf(stderr, "%s%08x", q % (stride / 4) ? " " : " | ", w[q]);
+            }
+            if (is_indexed) {
+                const auto& ib = maxwell3d->draw_manager.draw_state.index_buffer;
+                u32 ix[8]{}; gpu_memory->ReadBlockUnsafe(ib.StartAddress(), ix, sizeof ix);
+                std::fprintf(stderr, " | ib f%u:", static_cast<u32>(ib.format));
+                for (u32 q = 0; q < 8; ++q) std::fprintf(stderr, " %08x", ix[q]);
+            }
             std::fprintf(stderr, "\n");
         }
     }
