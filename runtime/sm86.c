@@ -695,8 +695,15 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
       if(tot>4){ untr(L,i,op12); return; }
       u32 n0= tot==4? 2 : tot==3? 2 : 1;
       for(u32 q=0;q<n0;q++) la[k++]=ra+q; for(u32 q=n0;q<tot;q++) la[k++]=rb+(q-n0);
-      /* bindless: the handle is the first source on Ampere, Maxwell has it first in Rb */
-      u32 ia=0; if(bl){ movr(L,TB,la[0]); ia=1; }
+      /* bindless: Maxwell has the handle first in Rb. (starfox) On Ampere it is the LAST of the coordinate sources, not the
+         first: all 68 scalar bindless TEX in Star Fox's dumped shaders (3D fog/scattering volumes Ra,Ra+1,Rb + handle Rb+1;
+         2D screen masks Ra,Ra+1 + handle Rb) build it as `LOP3 Rh = word | c2[0x5c0]` in that last register. Taking the first
+         gave Eden a coordinate as the handle: untraceable, so the c2[0] fallback (a 2D null texture, also under 3D fetches)
+         = the white-outs when the fleet appears and the missing ambient light. Only cases without extra sources (LOD,
+         offsets, depth compare) were seen; those keep the old order. SWR_SM86_TEXB_HANDLE_FIRST=1 = the old order always */
+      static int hfirst=-1; if(hfirst<0) hfirst= getenv("SWR_SM86_TEXB_HANDLE_FIRST")!=NULL;
+      int hlast= bl && !hfirst && nb==0;
+      u32 ia=0; if(bl){ movr(L,TB,la[hlast? nc-1 : 0]); ia= hlast? 0 : 1; }
       for(u32 q=0;q<nc-bl;q++) movr(L,TA+q,la[ia+q]);
       for(u32 q=0;q<nb;q++) movr(L,TB+bl+q,la[nc+q]);
       ra=TA; rb=TB; }
