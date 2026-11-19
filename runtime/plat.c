@@ -591,6 +591,24 @@ void swr_watch_arm(unsigned long long a, unsigned long long sz){
   g_ww_lo=lo; g_ww_hi=hi; g_ww_armed_at=g_ww_present; g_ww_on=1;
   if(mprotect(lo,(size_t)(hi-lo),PROT_READ)) fprintf(stderr,"watch: mprotect failed\n");
   else fprintf(stderr,"watch: armed %llx..%llx from a hot draw\n",(unsigned long long)(a&~0xFFFull),(unsigned long long)((a+sz+0xFFF)&~0xFFFull)); }
+/* (starfox, debug) SWR_DBG_SOA=<present>:<presents>: called from a hook hand-inserted in the generated F_13F09700 (the effect
+   vertex builder, StarFox_build/code_1625.c): logs its arguments, the 10 component-stream pointers of its x0 table and the
+   first values of each stream, to see where the oversized effect data comes from */
+#include "cpu.h"
+void swr_dbg_soa(CPU* c){
+  static long long from=-1, len=0; static int n;
+  if(from<0){ const char* e=getenv("SWR_DBG_SOA"); if(!e || sscanf(e,"%lld:%lld",&from,&len)!=2){ from=1ll<<60; len=0; } }
+  if((long long)g_ww_present<from || (long long)g_ww_present>=from+len || n>=600) return;
+  n++; extern u8* g_mem;
+  fprintf(stderr,"soa p%llu: x0=%llx x1=%llx w2=%d w3=%d w4=%d w5=%d w6=%d w7=%d sp+48=%llx\n",(unsigned long long)g_ww_present,
+    (unsigned long long)c->x[0],(unsigned long long)c->x[1],(int)c->x[2],(int)c->x[3],(int)c->x[4],(int)c->x[5],(int)c->x[6],(int)c->x[7],
+    (unsigned long long)c->x[29]);
+  if(c->x[0]>=0x10000 && c->x[0]<(1ull<<40)){
+    u64 p[10]; memcpy(p,g_mem+c->x[0],80);
+    for(int i=0;i<10;i++){ float f[4]={0}; if(p[i]>=0x10000 && p[i]<(1ull<<40)) memcpy(f,g_mem+p[i],16);
+      fprintf(stderr,"soa   s%d @%llx: %g %g %g %g\n",i,(unsigned long long)p[i],f[0],f[1],f[2],f[3]); } }
+}
+
 static int ww_catch(int sig, siginfo_t* si, void* pc, void* uc_){
   u8* f=(u8*)si->si_addr;
   if(!g_ww_on || sig!=SIGSEGV || f<g_ww_lo || f>=g_ww_hi) return 0;
