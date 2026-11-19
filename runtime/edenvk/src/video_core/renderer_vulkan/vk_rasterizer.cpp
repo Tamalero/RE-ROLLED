@@ -349,22 +349,24 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
             if (is_indexed) std::fprintf(stderr, " ib %llx f%u", (unsigned long long)ds.index_buffer.StartAddress(), static_cast<u32>(ds.index_buffer.format));
             {   // (starfox, debug) SWR_EVK_TRACE_CB=<bank>:<hex offset>[,...]: those fragment-stage constant words, as hex and
                 // float (the white-out hunt: the effect FS multiplies its colour by c6[0x3ac])
-                static std::vector<std::pair<u32, u32>> tcb;
+                // a 'v' before the bank (v4:20) reads the vertex stage's buffer instead of the fragment stage's
+                static std::vector<std::tuple<u32, u32, u32>> tcb;
                 static const bool tcb_init = [] {
                     if (const char* e = std::getenv("SWR_EVK_TRACE_CB")) while (*e) {
+                        u32 st = 4; if (*e == 'v') { st = 0; ++e; }
                         unsigned b = 0, o = 0; int used = 0;
                         if (std::sscanf(e, "%u:%x%n", &b, &o, &used) < 2 || !used) break;
-                        tcb.emplace_back(b, o); e += used; if (*e == ',') ++e; else break;
+                        tcb.emplace_back(st, b, o); e += used; if (*e == ',') ++e; else break;
                     }
                     return true;
                 }();
                 (void)tcb_init;
-                const auto& cbs = maxwell3d->state.shader_stages[4].const_buffers;
-                for (const auto& [b, o] : tcb) {
+                for (const auto& [st, b, o] : tcb) {
+                    const auto& cbs = maxwell3d->state.shader_stages[st].const_buffers;
                     u32 v = 0; float f = 0;
                     if (b < cbs.size() && cbs[b].enabled && o + 4 <= cbs[b].size) gpu_memory->ReadBlockUnsafe(cbs[b].address + o, &v, 4);
                     std::memcpy(&f, &v, 4);
-                    std::fprintf(stderr, " | c%u[%x]=%08x(%g)", b, o, v, f);
+                    std::fprintf(stderr, " | %sc%u[%x]=%08x(%g)", st ? "" : "v", b, o, v, f);
                 }
             }
             {   // fragment-stage constant buffers (index:address/size) and the first words of c9/c10 (light lists)
