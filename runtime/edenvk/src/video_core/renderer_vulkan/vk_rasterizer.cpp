@@ -284,6 +284,82 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
         }
     }
     std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    {   // (starfox, experiment) SWR_EVK_LIGHT_FIX=1|2: the forward-lit shaders read 0x70-byte light records from fragment cbuf 10
+        // (0xe000 bytes, 512 lights; +0x4c range factor, +0x60/+0x64 spot cone scale/offset). A spot whose cone scale is absurd
+        // (|scale| > 1e5, seen -1.95e14 with offset -82065 where every other spot has -111.6/0.0078) is =1 switched off (range
+        // factor 1e30, the shader's range test skips it) or =2 given a sane cone (-111.6338/0.0078). Patches guest memory (the
+        // game rewrites the buffer every frame) and invalidates Eden's copy. Overblown-lights / light-line experiment
+        static const int light_fix = [] { const char* e = std::getenv("SWR_EVK_LIGHT_FIX"); return e ? std::atoi(e) : 0; }();
+        if (light_fix) {
+            const auto& fc = maxwell3d->state.shader_stages[4].const_buffers;
+            if (fc.size() > 10 && fc[10].enabled && fc[10].size == 0xe000) {
+                static GPUVAddr last_a = 0; static unsigned long long last_d = 0; static unsigned long long nfix = 0;
+                const unsigned long long dn = swr_draws.load();
+                if (fc[10].address != last_a || dn > last_d + 4000) {   // once per buffer per frame (roughly)
+                    last_a = fc[10].address; last_d = dn;
+                    std::vector<u8> d(0xe000); gpu_memory->ReadBlockUnsafe(fc[10].address, d.data(), d.size());
+                    bool changed = false;
+                    for (u32 r = 0; r < 512; ++r) {
+                        float sc; std::memcpy(&sc, d.data() + r * 0x70 + 0x60, 4);
+                        if (std::fabs(sc) <= 1e5f) continue;   // also catches inf; NaN compares false -> handled below
+                        if (light_fix == 1) { const float big = 1e30f; std::memcpy(d.data() + r * 0x70 + 0x4c, &big, 4); }
+                        else { const float s = -111.6338f, o = 0.0078f; std::memcpy(d.data() + r * 0x70 + 0x60, &s, 4); std::memcpy(d.data() + r * 0x70 + 0x64, &o, 4); }
+                        changed = true; ++nfix;
+                        if (::swr_trace_on || nfix <= 20) std::fprintf(stderr, "T lightfix draw %llu: light %u cone scale %g fixed (mode %d, total %llu)\n", dn, r, sc, light_fix, nfix);
+                    }
+                    if (changed) {
+                        gpu_memory->WriteBlockUnsafe(fc[10].address, d.data(), d.size());
+                        if (const auto cc = gpu_memory->GpuToCpuAddress(fc[10].address)) buffer_cache.WriteMemory(*cc, d.size());
+                    }
+                }
+            }
+        }
+    }
+    {   // (starfox, debug) SWR_EVK_VDUMP_IDX=<index count>: in traced frames, every indexed draw with exactly that many indices
+        // writes its index buffer, its vertex streams 0-3 (up to the highest index) and the vertex stage's constant buffers
+        // to vdump_<draw>_{ib,s<n>,vc<n>}.bin in the working directory (the stretched engine-flame line hunt)
+        static const u32 vdump_idx = [] { const char* e = std::getenv("SWR_EVK_VDUMP_IDX"); return e ? static_cast<u32>(std::atoi(e)) : 0u; }();
+        if (vdump_idx && ::swr_trace_on && is_indexed && maxwell3d->draw_manager.draw_state.index_buffer.count == vdump_idx) {
+            const auto& rg = maxwell3d->regs;
+            const auto& ib = maxwell3d->draw_manager.draw_state.index_buffer;
+            const unsigned long long dn = swr_draws.load();
+            const u32 isz = ib.format == Maxwell::IndexFormat::UnsignedByte ? 1 : ib.format == Maxwell::IndexFormat::UnsignedShort ? 2 : 4;
+            std::vector<u8> ix(static_cast<size_t>(ib.count) * isz);
+            gpu_memory->ReadBlockUnsafe(ib.StartAddress(), ix.data(), ix.size());
+            u32 maxi = 0;
+            for (u32 q = 0; q < ib.count; ++q) { u32 v = 0; std::memcpy(&v, ix.data() + q * isz, isz); maxi = std::max(maxi, v); }
+            auto put = [dn](const char* tag, const void* p, size_t n) {
+                char fn[96]; std::snprintf(fn, sizeof fn, "vdump_%llu_%s.bin", dn, tag);
+                if (FILE* f = std::fopen(fn, "wb")) { std::fwrite(p, 1, n, f); std::fclose(f); } };
+            put("ib", ix.data(), ix.size());
+            std::fprintf(stderr, "T vdump draw %llu: %u indices (size %u) max %u base %d", dn, ib.count, isz, maxi, static_cast<int>(maxwell3d->draw_manager.draw_state.base_index));
+            std::fprintf(stderr, " prog %llx vs@%llx fs@%llx va0=%08x", (unsigned long long)rg.program_region.Address(),
+                         (unsigned long long)(rg.program_region.Address() + rg.pipelines[1].offset),
+                         (unsigned long long)(rg.program_region.Address() + rg.pipelines[5].offset), rg.vertex_attrib_format[0].hex);
+            for (u32 v = 0; v < 4; ++v) {
+                const auto& vs = rg.vertex_streams[v];
+                if (!vs.IsEnabled() || !vs.stride.Value()) continue;
+                std::vector<u8> d(static_cast<size_t>(maxi + 1) * vs.stride.Value());
+                gpu_memory->ReadBlockUnsafe(vs.Address(), d.data(), d.size());
+                char tag[8]; std::snprintf(tag, sizeof tag, "s%u", v); put(tag, d.data(), d.size());
+                std::fprintf(stderr, " s%u=%llx/%u", v, (unsigned long long)vs.Address(), vs.stride.Value());
+            }
+            const auto& cbs = maxwell3d->state.shader_stages[0].const_buffers;
+            for (u32 k = 0; k < cbs.size(); ++k) {
+                if (!cbs[k].enabled || !cbs[k].size || cbs[k].size > 0x10000) continue;
+                std::vector<u8> d(cbs[k].size); gpu_memory->ReadBlockUnsafe(cbs[k].address, d.data(), d.size());
+                char tag[8]; std::snprintf(tag, sizeof tag, "vc%u", k); put(tag, d.data(), d.size());
+                std::fprintf(stderr, " vc%u=%llx/%x", k, (unsigned long long)cbs[k].address, cbs[k].size);
+            }
+            const auto& fcbs = maxwell3d->state.shader_stages[4].const_buffers;   // and the fragment stage's (fc<n>)
+            for (u32 k = 0; k < fcbs.size(); ++k) {
+                if (!fcbs[k].enabled || !fcbs[k].size || fcbs[k].size > 0x10000) continue;
+                std::vector<u8> d(fcbs[k].size); gpu_memory->ReadBlockUnsafe(fcbs[k].address, d.data(), d.size());
+                char tag[8]; std::snprintf(tag, sizeof tag, "fc%u", k); put(tag, d.data(), d.size());
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
     {   // (starfox) SWR_EVK_FRESH_VB=1: re-read small vertex/index buffers (<= 256 KB) from guest memory on every draw.
         // Star Fox's enemy engine/weapon effects draw from a per-frame CPU ring (each draw: its own vertex + index
         // buffer side by side); stale data there = giant stretched triangles = the white fleet frames
