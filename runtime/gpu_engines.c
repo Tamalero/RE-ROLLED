@@ -405,6 +405,19 @@ static void ampere_method(GpuChannel* ch, u32 m, u32 v);
 #include "edenvk.h"
 static void evk_fwd(GpuChannel* ch, u32 m){ edenvk_method(ch->id,0,m,R3(m),1); }
 static void evk_3d(GpuChannel* ch, u32 m, u32 v, int last){
+  /* (starfox, debug) SWR_AMP_DRAW_LOG=<index count>: the last 40 3D methods before an Ampere indexed draw of that many
+     indices, with the index buffer registers (wrong index buffer on the effect trail draws?) */
+  { static int want=-1; static u32 ring[40][2]; static u32 rp; static int nl;
+    if(want<0){ const char* e=getenv("SWR_AMP_DRAW_LOG"); want= e? atoi(e) : 0; }
+    if(want){ ring[rp%40][0]=m; ring[rp%40][1]=v; rp++;
+      { static int ns; int drawish= m==0x585 || m==0x586 || (m>=0x98 && m<=0x9D) || m==0x5F8 || m==0x5F7 || m==0x5F6;
+        if(want==40 && ((m>=0x5F9 && m<=0x5FE) || m==0x485 || m==0x486 || (m==0x586 && ((v>>26)&3)) || m==0x9B || m==0x9D) && ns<24){ ns++;
+          LOG("ampdraw40: method %x = %x | 5f2/3 %x%08x 5f6 %x 5f7 %u 5f8 %u 98 %x 99 %x 9a %u | last:",m,v,R3(0x5F2),R3(0x5F3),R3(0x5F6),R3(0x5F7),R3(0x5F8),R3(0x98),R3(0x99),R3(0x9A));
+          for(u32 i=0;i<40;i++){ u32 k=(rp+i)%40; LOG(" %x=%x",ring[k][0],ring[k][1]); } LOG("\n"); } }
+      if((int)v==want && want!=40 && nl<12){ nl++;
+        LOG("ampdraw: method %x = %u\n",m,v);
+        LOG("ampdraw ch%u count %u first %u ctrl %08x | ib %08x%08x size %08x%08x fmt(5F6) %08x | last methods:",ch->id,v,R3(0x9A),R3(0x98),R3(0x5F2),R3(0x5F3),R3(0x8E),R3(0x8F),R3(0x5F6));
+        for(u32 i=0;i<40;i++){ u32 k=(rp+i)%40; LOG(" %x=%x",ring[k][0],ring[k][1]); } LOG("\n"); } } }
   R3(m)=v;
   switch(m){
     case 0x45: ch->mme_upload_ptr= ch->ampere? v*3 : v; return;

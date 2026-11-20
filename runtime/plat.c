@@ -776,7 +776,12 @@ void swr_dbg_soa(CPU* c){
         for(int i=0;i<3;i++) memcpy(&f0[i],g_mem+p[i],4); }
       char b[256]; int m=snprintf(b,sizeof b,"soc p%llu dst=%llx n=%d w2=%d w3=%d w4=%d w5=%d w6=%d nan=%d first=%g,%g,%g\n",(unsigned long long)g_ww_present,
         (unsigned long long)c->x[1],cnt,(int)c->x[2],(int)c->x[3],(int)c->x[4],(int)c->x[5],(int)c->x[6],bad,f0[0],f0[1],f0[2]);
-      if(m>0 && write(2,b,(size_t)m)<0){} } }
+      if(m>0 && write(2,b,(size_t)m)<0){}
+      /* SWR_DBG_SOA_BT=1: the first 40 calls with 3 corners per point (the trail glows) also log the guest call chain */
+      { static int bt=-1, nb; if(bt<0) bt= getenv("SWR_DBG_SOA_BT")!=NULL;
+        if(bt && (int)c->x[3]==3 && nb<40){ nb++; extern int backtrace(void**,int); void* f[24]; int k=backtrace(f,24); char q[512]; int o=snprintf(q,sizeof q,"socbt n=%d dst=%llx:",cnt,(unsigned long long)c->x[1]);
+          for(int i=1;i<k && o<(int)sizeof q-24;i++){ Dl_info d; if(dladdr(f[i],&d) && d.dli_fname && strstr(d.dli_fname,"_code.so")) o+=snprintf(q+o,sizeof q-o," %llx",(unsigned long long)((u8*)f[i]-(u8*)d.dli_fbase)); }
+          o+=snprintf(q+o,sizeof q-o,"\n"); if(write(2,q,(size_t)o)<0){} } } } }
   static long long from=-1, len=0; static int n;
   if(from<0){ const char* e=getenv("SWR_DBG_SOA"); if(!e || sscanf(e,"%lld:%lld",&from,&len)!=2){ from=1ll<<60; len=0; } }
   if((long long)g_ww_present<from || (long long)g_ww_present>=from+len || n>=600) return;

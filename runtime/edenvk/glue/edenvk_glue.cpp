@@ -306,7 +306,18 @@ void edenvk_method(u32 ch, u32 engine, u32 m, u32 v, int last) {
     auto& p = *c.cs->payload;
     auto& s = *g->sys;
     switch (engine) {
-    case 0: p.maxwell_3d.CallMethod(s, m, v, last != 0); break;
+    case 0: {
+        // (starfox) instanced draws sent as plain methods (BEGIN with "subsequent instance", END, repeated) are deferred
+        // by Eden and only drawn at the next "first" BEGIN, i.e. inside the NEXT draw, with whatever state that draw has
+        // set by then (it sets its vertex streams before its BEGIN): the 9-instance glow draws then used the next effect's
+        // vertex buffer with their own 390-index ribbon index buffer -> giant triangles x9 -> the white-outs, lines and
+        // spikes. Eden only flushes after macros (CallMacroMethod); on hardware each instance draws at its END. Flush the
+        // pending instances before any method that isn't part of the sequence. SWR_EVK_NO_INST_FLUSH=1 = Eden's behaviour
+        static const bool no_flush = getenv("SWR_EVK_NO_INST_FLUSH") != nullptr;
+        if (!no_flush && m != 0x585 && m != 0x586 && m != 0x5F7 && m != 0x5F8)
+            p.maxwell_3d.draw_manager.DrawDeferred(p.maxwell_3d);
+        p.maxwell_3d.CallMethod(s, m, v, last != 0);
+        break; }
     case 1: p.kepler_compute.CallMethod(s, m, v, last != 0); break;
     case 2: p.kepler_memory.CallMethod(s, m, v, last != 0); break;
     case 3: p.fermi_2d.CallMethod(s, m, v, last != 0); break;
