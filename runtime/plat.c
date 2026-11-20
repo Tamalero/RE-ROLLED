@@ -605,8 +605,10 @@ void swr_dbg_soa(CPU* c){
     (unsigned long long)c->x[29]);
   if(c->x[0]>=0x10000 && c->x[0]<(1ull<<40)){
     u64 p[10]; memcpy(p,g_mem+c->x[0],80);
-    for(int i=0;i<10;i++){ float f[4]={0}; if(p[i]>=0x10000 && p[i]<(1ull<<40)) memcpy(f,g_mem+p[i],16);
-      fprintf(stderr,"soa   s%d @%llx: %g %g %g %g\n",i,(unsigned long long)p[i],f[0],f[1],f[2],f[3]); } }
+    int cnt=(int)c->x[7]; if(cnt<4) cnt=4; if(cnt>24) cnt=24;   /* all positions of the call (up to 24 vertices) */
+    for(int i=0;i<10;i++){ float f[24]={0}; int nn= i<3? cnt : 4; if(p[i]>=0x10000 && p[i]<(1ull<<40)) memcpy(f,g_mem+p[i],4*nn);
+      fprintf(stderr,"soa   s%d @%llx:",i,(unsigned long long)p[i]); for(int k=0;k<nn;k++) fprintf(stderr," %g",f[k]); fprintf(stderr,"\n"); }
+    { float sc[4]={0}; u64 a=gr64(c->x[29]+48); if(a>=0x10000 && a<(1ull<<40)) memcpy(sc,g_mem+a,16); fprintf(stderr,"soa   scale/offset %g %g %g %g\n",sc[0],sc[1],sc[2],sc[3]); } }
 }
 
 static int ww_catch(int sig, siginfo_t* si, void* pc, void* uc_){
@@ -627,12 +629,18 @@ static void ww_trap(int sig, siginfo_t* si, void* uc_){
 #endif
   if(g_ww_on) mprotect(t_ww_page,4096,PROT_READ);
   extern u8* g_mem; int k=-1;
+  { static int nanonly=-1; if(nanonly<0) nanonly= getenv("SWR_WATCH_NAN")!=NULL;   /* only stores that write a NaN float */
+    if(nanonly){ int isn=0; for(int q=0;q<4;q++){ u32 v; memcpy(&v,t_ww_addr+4*q,4); if((v&0x7f800000u)==0x7f800000u && (v&0x7fffffu)) isn=1; }
+      if(!isn){ t_ww_page=NULL; return; } } }
   for(int i=0;i<g_ww_npc;i++) if(g_ww_pcs[i].pc==t_ww_pc){ k=i; break; }
   if(k<0 && g_ww_npc<WW_NPC){ k=g_ww_npc; g_ww_pcs[k].pc=t_ww_pc; g_ww_pcs[k].cnt=0; g_ww_npc++; }
   if(k>=0 && g_ww_pcs[k].cnt++<6){
     Dl_info di; unsigned long long off=0; if(dladdr(t_ww_pc,&di)) off=(unsigned long long)((u8*)t_ww_pc-(u8*)di.dli_fbase);
     u32 v; memcpy(&v,t_ww_addr,4); float fv; memcpy(&fv,&v,4);
-    fprintf(stderr,"watch: pc +%llx wrote %llx = %08x (%g)\n",off,(unsigned long long)(t_ww_addr-g_mem),v,fv); }
+    fprintf(stderr,"watch: pc +%llx wrote %llx = %08x (%g) |",off,(unsigned long long)(t_ww_addr-g_mem),v,fv);
+    extern int backtrace(void**,int); void* bt[16]; int nb=backtrace(bt,16);
+    for(int q=2;q<nb;q++){ Dl_info d2; if(dladdr(bt[q],&d2) && d2.dli_fname && strstr(d2.dli_fname,"_code.so")) fprintf(stderr," %llx",(unsigned long long)((u8*)bt[q]-(u8*)d2.dli_fbase)); }
+    fprintf(stderr,"\n"); }
   t_ww_page=NULL; }
 
 static void sighandler(int sig, siginfo_t* si, void* uc_){
