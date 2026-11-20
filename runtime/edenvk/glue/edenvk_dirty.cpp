@@ -180,13 +180,13 @@ void edenvk_dirty_scan(const std::function<void(PAddr, size_t)>& cb) {
     // to any page faults, and they all queue on the mmap lock (VM 102: threads in lock_mm_and_find_vma, ~1 FPS).
     // SWR_EVK_DIRTY_MIN_MS=N skips scans closer than N ms to the last one (writes are still caught by the next scan:
     // the soft-dirty bits stay set until cleared). SWR_EVK_DIRTY_STATS=1 logs scans and their cost every 5 s
-    static int min_ms = -1, stats = 0; static u64 last = 0, n_scan = 0, n_skip = 0, t_scan = 0, t_log = 0, n_walk = 0, n_hit = 0, n_runs = 0;
+    static int min_ms = -1, stats = 0; static u64 last = 0, n_scan = 0, n_skip = 0, t_scan = 0, t_log = 0, n_walk = 0, n_hit = 0, n_runs = 0, n_full = 0, n_late = 0;
     if (min_ms < 0) { const char* e = getenv("SWR_EVK_DIRTY_MIN_MS"); min_ms = e ? atoi(e) : 0; stats = getenv("SWR_EVK_DIRTY_STATS") != nullptr; }
     const u64 t0 = now_ns();
     if (stats && t0 - t_log > 5000000000ull) {
-        if (t_log) logf_(0, "edenvk: dirty scans %llu (skipped %llu), %.1f ms in them, last 5 s; per scan %llu pages walked in %llu runs, %llu written\n", (unsigned long long)n_scan,
-                         (unsigned long long)n_skip, t_scan / 1e6, (unsigned long long)(n_scan ? n_walk / n_scan : 0), (unsigned long long)(n_scan ? n_runs / n_scan : 0), (unsigned long long)(n_scan ? n_hit / n_scan : 0));
-        t_log = t0; n_scan = n_skip = t_scan = n_walk = n_hit = n_runs = 0;
+        if (t_log) logf_(0, "edenvk: dirty scans %llu (%llu full, skipped %llu), %.1f ms in them, last 5 s; per scan %llu pages walked in %llu runs, %llu written; %llu pages found only by a full scan\n", (unsigned long long)n_scan, (unsigned long long)n_full,
+                         (unsigned long long)n_skip, t_scan / 1e6, (unsigned long long)(n_scan ? n_walk / n_scan : 0), (unsigned long long)(n_scan ? n_runs / n_scan : 0), (unsigned long long)(n_scan ? n_hit / n_scan : 0), (unsigned long long)n_late);
+        t_log = t0; n_scan = n_skip = t_scan = n_walk = n_hit = n_runs = n_full = n_late = 0;
     }
     if (min_ms > 0 && t0 - last < static_cast<u64>(min_ms) * 1000000ull) { ++n_skip; return; }
     last = t0; ++n_scan;
@@ -216,7 +216,6 @@ void edenvk_dirty_scan(const std::function<void(PAddr, size_t)>& cb) {
             }
         }
 #else
-        if (stats) { n_runs += runs_first.size(); for (size_t r = 0; r < runs_first.size(); ++r) n_walk += runs_last[r] - runs_first[r] + 1; }
         if (wp_mode == 1) {
             // (starfox) SWR_EVK_SCAN_THREADS=N splits the walk over N threads (default 1): each scan walks ~575k cached pages to
             // find ~30 written ones (3.3 ms on VM 102, ~80 scans a second on the GPU thread). Same result, but parallel scans
@@ -225,11 +224,31 @@ void edenvk_dirty_scan(const std::function<void(PAddr, size_t)>& cb) {
             if (nthr < 0) { const char* e = getenv("SWR_EVK_SCAN_THREADS"); nthr = e ? atoi(e) : 1; if (nthr < 1) nthr = 1; if (nthr > 16) nthr = 16; }
             const u64 base = reinterpret_cast<u64>(g_mem);
             struct Seg { u64 start, end; };
+            // (starfox) SWR_EVK_HOT_SCAN=<ms>: between full scans (at most one every <ms>), each submit walks only the "hot"
+            // 256 KB blocks, where the CPU wrote during the last HOT_GENS full scans: per-frame constants, vertex streams...
+            // A write to any other cached page is still found, by the next full scan (at most <ms> late). 0/unset = every
+            // scan is a full scan, as before. A full scan walks ~575k pages for ~30 written ones (3.3 ms on VM 102)
+            static int hot_ms = -2; static u64 last_full = 0, gen = 0; static std::map<u64, u64> hot;   // block -> gen last written
+            constexpr u64 HOT_BITS = 6, HOT_GENS = 8;   // 64 pages per block
+            if (hot_ms == -2) { const char* e = getenv("SWR_EVK_HOT_SCAN"); hot_ms = e ? atoi(e) : 0; if (hot_ms < 0) hot_ms = 0;
+                if (hot_ms) logf_(0, "edenvk: write tracking: hot-block scans, a full scan every %d ms at most\n", hot_ms); }
+            const bool full = !hot_ms || t0 - last_full >= static_cast<u64>(hot_ms) * 1000000ull;
+            if (full) { last_full = t0; ++gen; if (stats) ++n_full; }
             u64 total = 0;
-            for (size_t r = 0; r < runs_first.size(); ++r) total += runs_last[r] - runs_first[r] + 1;
-            const int nt = total < 16384 ? 1 : nthr;   // small walks: not worth a thread
+            std::vector<Seg> hot_segs;
+            if (!full) {
+                for (auto it = hot.begin(); it != hot.end();) {
+                    if (it->second + HOT_GENS < gen) { it = hot.erase(it); continue; }
+                    const u64 f = it->first << HOT_BITS, l = f + (1ull << HOT_BITS);
+                    if (!hot_segs.empty() && hot_segs.back().end == base + (f << PAGE_BITS)) hot_segs.back().end = base + (l << PAGE_BITS);
+                    else hot_segs.push_back({base + (f << PAGE_BITS), base + (l << PAGE_BITS)});
+                    total += 1ull << HOT_BITS; ++it;
+                }
+            } else for (size_t r = 0; r < runs_first.size(); ++r) total += runs_last[r] - runs_first[r] + 1;
+            const int nt = (!full || total < 16384) ? 1 : nthr;   // small walks: not worth a thread
             std::vector<std::vector<Seg>> parts(nt);
-            {
+            if (!full) parts[0] = hot_segs;
+            else {
                 const u64 per = (total + nt - 1) / nt; int k = 0; u64 have = 0;
                 for (size_t r = 0; r < runs_first.size(); ++r) {
                     u64 p = runs_first[r];
@@ -268,6 +287,7 @@ void edenvk_dirty_scan(const std::function<void(PAddr, size_t)>& cb) {
                     }
                 }
             };
+            if (stats) { n_walk += total; n_runs += full ? runs_first.size() : hot_segs.size(); }
             std::vector<std::thread> th;
             for (int k = 1; k < nt; ++k) th.emplace_back(work, k);
             work(0);
@@ -284,7 +304,13 @@ void edenvk_dirty_scan(const std::function<void(PAddr, size_t)>& cb) {
                 all.insert(all.end(), res[k].failed.begin(), res[k].failed.end());
                 std::sort(all.begin(), all.end());
                 for (auto& [hs, he] : all)
-                    for (u64 p = (hs - base) >> PAGE_BITS; p < ((he - base) >> PAGE_BITS); ++p) emit(p);
+                    for (u64 p = (hs - base) >> PAGE_BITS; p < ((he - base) >> PAGE_BITS); ++p) {
+                        if (hot_ms) {
+                            if (stats && full && counts[p]) { auto hb = hot.find(p >> HOT_BITS); if (hb == hot.end() || hb->second + HOT_GENS < gen - 1) ++n_late; }
+                            hot[p >> HOT_BITS] = gen;
+                        }
+                        if (counts[p]) emit(p);   // (a hot block can hold pages that aren't cached)
+                    }
             }
             self_pages.clear();
         } else {
