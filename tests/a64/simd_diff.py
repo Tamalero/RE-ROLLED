@@ -21,9 +21,11 @@ tries = 0
 while len(cases) < game + nfuzz and tries < 3000000:
     tries += 1
     r_ = random.random()
-    if r_ < 0.1: w = (random.getrandbits(32) & 0xFFE0FFFF & ~0x001E0000) | 0x5E000400 | (random.getrandbits(5) << 16)
-    elif r_ < 0.8: w = (random.getrandbits(32) & ~0xF1000000) | 0x0E000000   # 0 x x 0 111 x ...: SIMD data processing
-    else: w = (random.getrandbits(32) & ~0xBF000000) | 0x0D000000                        # single-structure ld/st
+    if r_ < 0.1: w = (random.getrandbits(32) & 0xFFE0FFFF & ~0x001E0000) | 0x5E000400 | (random.getrandbits(5) << 16)   # scalar DUP
+    elif r_ < 0.3: w = (random.getrandbits(32) & 0x21FFFFFF) | 0x5E000000      # 0 1 x 1 111 x ...: scalar SIMD
+    elif r_ < 0.7: w = (random.getrandbits(32) & ~0xF1000000) | 0x0E000000    # 0 x x 0 111 x ...: SIMD data processing
+    elif r_ < 0.85: w = (random.getrandbits(32) & ~0xBF000000) | 0x0D000000   # single-structure ld/st
+    else: w = (random.getrandbits(32) & 0x40DFFFFF) | 0x0C000000               # multiple-structure ld/st
     if w in cases: continue
     c = fast(w)
     if c: cases[w] = c

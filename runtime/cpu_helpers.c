@@ -441,6 +441,11 @@ static u64 fcmpmask(int sel, f64 a, f64 b, int sz){
 f32 vl_fop2_32(int sel, f32 a, f32 b){ return (f32)fop2(sel,f2d_keep_(a),f2d_keep_(b),0); }
 f32 vl_frint32(f32 a, int rm){ return (f32)fp_round(f2d_keep_(a),rm); }
 f32 vl_recpe32(f32 a){ return (f32)(f64)fp_recpe32((f32)f2d_keep_(a)); }
+f64 vl_fop2_64(int sel, f64 a, f64 b){ return fop2(sel,a,b,1); }
+f32 vl_add_keep32(f32 a, f32 b){ return (f32)(f2d_keep_(a)+f2d_keep_(b)); }
+f32 vl_mul_keep32(f32 a, f32 b){ return (f32)(f2d_keep_(a)*f2d_keep_(b)); }
+f32 vl_fmla32(f32 d, f32 a, f32 b, int neg){ f64 x=f2d_keep_(a); if(neg) x=dneg_(x); return (f32)fmla_(f2d_keep_(d),x,f2d_keep_(b),0); }
+u64 vl_vshl(CPU* c, u64 a, u64 b, int eb, int U, int rnd, int sat){ return vshl(c,a,b,eb,U,rnd,sat); }
 
 /* three-same, vector + scalar */
 static int simd_3same(CPU* c, u32 w, int scalar){

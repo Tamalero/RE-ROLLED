@@ -943,7 +943,11 @@ def _(g):
 
 # structure ld/st and the whole "data processing - SIMD" group
 @ins('SIMD_LDST', '0 x 0011 0 0x x xxxxxx xxxx xx xxxxx xxxxx')
-def _(g): return simd_fallback(g)
+def _(g):
+    if g.static:
+        f = fast_ldstm(g)
+        if f: return f
+    return simd_fallback(g)
 
 
 @ins('SIMD_LDST1', '0 x 0011 0 1x x xxxxxx xxxx xx xxxxx xxxxx')
@@ -1110,6 +1114,8 @@ def _f_3same(w, Q, U, size, rd, rn, rm):
         elif not U and hi and op == 0x18: sel = 7
         elif U and not hi and op == 0x1A: sel = 0; pair = True
         elif not U and not hi and op == 0x1F: sel = 10
+        elif not U and hi and op == 0x1F: sel = 11
+        elif U and hi and op == 0x1A: sel = 8
         else: return None
         if sel is not None and sz: return None
         s = hd
@@ -1141,6 +1147,11 @@ def _f_3same(w, Q, U, size, rd, rn, rm):
         elif op == 0x06: e = '(%s>%s)? %s : 0' % ((ua, ub, ones) if U else (sa, sb, ones))
         elif op == 0x07: e = '(%s>=%s)? %s : 0' % ((ua, ub, ones) if U else (sa, sb, ones))
         elif op == 0x13 and not U and eb < 64: e = '(%s)((u64)%s*(u64)%s)' % (C, ua, ub)
+        elif op in (0x0C, 0x0D) and eb < 64:
+            x, y = (ua, ub) if U else (sa, sb)
+            e = '(%s)(%s%s%s? %s : %s)' % (C, x, '>' if op == 0x0C else '<', y, x, y)
+        elif op in (0x08, 0x09, 0x0A):
+            e = '(%s)vl_vshl(c,%s,%s,%d,%d,%d,%d)' % (C, ua, ub, eb, U, 1 if op == 0x0A else 0, 1 if op == 0x09 else 0)
         else: return None
         s += 'r.%s[%d]=%s; ' % (UT, i, e)
     return s + _tail(Q, rd)
@@ -1162,6 +1173,26 @@ def _f_2misc(w, Q, U, size, rd, rn):
             if cmp is None: return None
             s += 'r.%s[%d]=(a.%s[%d]%s0)? %s : 0; ' % (IT, i, T, i, cmp, ones)
         return s + _tail(Q, rd)
+    if op == 0x16 and not hi and not U:   # FCVTN / FCVTN2
+        off = (2 if sz else 4) if Q else 0
+        s = '{ V128 a=c->v[%d], o; ' % rn + ('o=c->v[%d]; ' % rd if Q else 'o.d[0]=0; o.d[1]=0; ')
+        if sz: s += ''.join('o.f[%d]=(f32)a.df[%d]; ' % (i + off, i) for i in range(2))
+        else: s += ''.join('o.h[%d]=f32_to_f16(a.f[%d]); ' % (i + off, i) for i in range(4))
+        return s + _tail(Q, rd, 'o')
+    if op >= 0x16 and op not in (0x16, 0x17):
+        k = (U << 6) | (hi << 5) | op
+        cv = {0x1A: (0, 0), 0x3A: (1, 0), 0x1B: (2, 0), 0x3B: (3, 0), 0x1C: (4, 0), 0x5A: (0, 1), 0x7A: (1, 1), 0x5B: (2, 1), 0x7B: (3, 1), 0x5C: (4, 1)}.get(k)
+        if k in (0x1D, 0x5D) or cv:
+            if sz and not Q: return None
+            n = 2 if sz else (4 if Q else 2); s = hd
+            for i in range(n):
+                if k == 0x1D: s += ('r.df[%d]=(f64)(i64)a.d[%d]; ' if sz else 'r.f[%d]=(f32)(i32)a.s[%d]; ') % (i, i)
+                elif k == 0x5D: s += ('r.df[%d]=(f64)a.d[%d]; ' if sz else 'r.f[%d]=(f32)a.s[%d]; ') % (i, i)
+                else:
+                    rmode, uns = cv
+                    if sz: s += 'r.d[%d]=%s(a.df[%d],%d); ' % (i, 'fcvt_u64' if uns else '(u64)fcvt_s64', i, rmode)
+                    else: s += 'r.s[%d]=%s((f64)a.f[%d],%d); ' % (i, 'fcvt_u32' if uns else '(u32)fcvt_s32', i, rmode)
+            return s + _tail(Q, rd)
     if op >= 0x16:
         if op in (0x16, 0x17) and not hi: return None
         if sz: return None
@@ -1171,6 +1202,10 @@ def _f_2misc(w, Q, U, size, rd, rn):
         elif k == 0x3D: f = lambda i: 'r.f[%d]=vl_recpe32(a.f[%d]); ' % (i, i)
         else: return None
         return hd + ''.join(f(i) for i in range(n)) + _tail(Q, rd)
+    if op == 0x13 and U and size < 3:   # SHLL / SHLL2
+        eb = 8 << size; m = 64 // eb; off = m if Q else 0
+        s = hd + ''.join('r.%s[%d]=(%s)((u64)a.%s[%d]<<%d); ' % (_UT[size + 1], i, _UC[size + 1], _UT[size], i + off, eb) for i in range(m))
+        return s + 'c->v[%d]=r; }' % rd
     if op in (0x12, 0x14) or (op == 0x13 and U):
         if not (op == 0x12 and not U and size < 3): return None
         eb = 8 << size; m = 64 // eb; off = m if Q else 0
@@ -1222,17 +1257,126 @@ def _f_across(w, Q, U, size, rd, rn):
     return s + 'c->v[%d]=r; }' % rd
 
 
+def _f_shimm(w, Q, U, rd, rn):
+    immh = (w >> 19) & 15; immb = (w >> 16) & 7; op = (w >> 11) & 31
+    if not immh: return None
+    sz = 3
+    while sz >= 0 and not (immh >> sz) & 1: sz -= 1
+    eb = 8 << sz; imm = (immh << 3) | immb; shr = 2 * eb - imm; shl = imm - eb
+    UT = _UT[sz]; ST = _ST[sz]; C = _UC[sz]
+    if op == 0x14:   # SSHLL / USHLL (and their 2 forms)
+        if sz == 3: return None
+        m = 64 // eb; off = m if Q else 0
+        s = '{ V128 a=c->v[%d], r; r.d[0]=0; r.d[1]=0; ' % rn
+        for i in range(m):
+            src = '(u64)a.%s[%d]' % (UT, i + off) if U else '(u64)(i64)a.%s[%d]' % (ST, i + off)
+            s += 'r.%s[%d]=(%s)(%s<<%d); ' % (_UT[sz + 1], i, _UC[sz + 1], src, shl)
+        return s + 'c->v[%d]=r; }' % rd
+    if sz == 3 and not Q: return None
+    n = (128 if Q else 64) // eb
+    if op == 0x0A and not U:
+        s = '{ V128 a=c->v[%d], r; r.d[0]=0; r.d[1]=0; ' % rn
+        s += ''.join('r.%s[%d]=(%s)((u64)a.%s[%d]<<%d); ' % (UT, i, C, UT, i, shl) for i in range(n))
+        return s + _tail(Q, rd)
+    if op not in (0x00, 0x02, 0x04, 0x06) and not (op == 0x08 and U): return None
+    s = '{ V128 a=c->v[%d], d=c->v[%d], r; r.d[0]=0; r.d[1]=0; (void)d; ' % (rn, rd)
+    for i in range(n):
+        u = '(u64)a.%s[%d]' % (UT, i); sv = '(i64)a.%s[%d]' % (ST, i); z = '(u64)d.%s[%d]' % (UT, i)
+        if op == 0x08:   # SRI
+            mk = 0 if shr >= 64 else ((1 << eb) - 1) >> shr
+            e = '(%s&0x%XULL)|%s' % (z, ~mk & 0xFFFFFFFFFFFFFFFF, '0' if shr >= 64 else '(%s>>%d)' % (u, shr))
+        else:
+            rnd = (op >> 2) & 1; acc = op in (0x02, 0x06)
+            if U:
+                if shr >= 64: v = '(%s>>63)' % u if rnd else '0'
+                else: v = '((%s>>%d)%s)' % (u, shr, ('+((%s>>%d)&1)' % (u, shr - 1)) if rnd else '')
+            else:
+                if shr >= 64: v = '0' if rnd else '(u64)(%s<0? -1 : 0)' % sv
+                else: v = '(u64)((%s>>%d)%s)' % (sv, shr, ('+((%s>>%d)&1)' % (sv, shr - 1)) if rnd else '')
+            e = '%s+%s' % (z, v) if acc else v
+        s += 'r.%s[%d]=(%s)(%s); ' % (UT, i, C, e)
+    return s + _tail(Q, rd)
+
+
+def _f_3same_scalar(w, U, size, rd, rn, rm):
+    op = (w >> 11) & 31
+    if op < 0x18: return None
+    sz = size & 1; hi = size >> 1; T = 'df' if sz else 'f'; IT = 'd' if sz else 's'
+    cmp = sel = None
+    if not U and not hi and op == 0x1C: cmp = '=='
+    elif U and not hi and op == 0x1C: cmp = '>='
+    elif U and hi and op == 0x1C: cmp = '>'
+    elif U and hi and op == 0x1A: sel = 8
+    elif not U and not hi and op == 0x1F: sel = 10
+    elif not U and hi and op == 0x1F: sel = 11
+    else: return None
+    s = '{ V128 a=c->v[%d], b=c->v[%d], r; r.d[0]=0; r.d[1]=0; ' % (rn, rm)
+    if cmp: s += 'r.%s[0]=(a.%s[0]%sb.%s[0])? %s : 0; ' % (IT, T, cmp, T, '~0ull' if sz else '0xFFFFFFFFu')
+    elif sz: s += 'r.df[0]=vl_fop2_64(%d,a.df[0],b.df[0]); ' % sel
+    else: s += 'r.f[0]=vl_fop2_32(%d,a.f[0],b.f[0]); ' % sel
+    return s + 'c->v[%d]=r; }' % rd
+
+
+def _f_pairs(w, U, size, rd, rn):   # scalar pairwise: ADDP d, FADDP, FMAXNMP, FMINNMP
+    op = (w >> 12) & 31; sz = size & 1; hi = size >> 1
+    s = '{ V128 a=c->v[%d], r; r.d[0]=0; r.d[1]=0; ' % rn
+    if not U:
+        if op != 0x1B or size != 3: return None
+        return s + 'r.d[0]=a.d[0]+a.d[1]; c->v[%d]=r; }' % rd
+    if op == 0x0D and not hi: e = 'a.df[0]+a.df[1]' if sz else 'vl_add_keep32(a.f[0],a.f[1])'
+    elif op == 0x0C: e = ('fp_%snm64(a.df[0],a.df[1])' % ('min' if hi else 'max')) if sz else 'vl_fop2_32(%d,a.f[0],a.f[1])' % (7 if hi else 6)
+    else: return None
+    return s + 'r.%s[0]=%s; c->v[%d]=r; }' % ('df' if sz else 'f', e, rd)
+
+
+def _f_elem_scalar(w, U, size, rd, rn):   # FMLA / FMLS / FMUL (scalar, by element), f32 only
+    op = (w >> 12) & 15; L = (w >> 21) & 1; Mb = (w >> 20) & 1; H = (w >> 11) & 1
+    if U or op not in (1, 5, 9) or size != 2: return None
+    m = (Mb << 4) | ((w >> 16) & 15); idx = (H << 1) | L
+    s = '{ f32 a=c->v[%d].f[0], d=c->v[%d].f[0], e=c->v[%d].f[%d]; V128 r; r.d[0]=0; r.d[1]=0; (void)d; ' % (rn, rd, m, idx)
+    # FMUL: the interpreter's plain x*b lets the compiler pick the NaN operand; fop2 sel 2 follows ARM's NaN rules
+    s += 'r.f[0]=%s; ' % ('vl_fop2_32(2,a,e)' if op == 9 else 'vl_fmla32(d,a,e,%d)' % (op == 5))
+    return s + 'c->v[%d]=r; }' % rd
+
+
+def fast_ldstm(g):
+    """LD1-LD4 / ST1-ST4 (multiple structures), as simd_ldst does them"""
+    w = g.w
+    Q = (w >> 30) & 1; L = (w >> 22) & 1; post = (w >> 23) & 1; rm = (w >> 16) & 31; rn = (w >> 5) & 31; rt = w & 31
+    if (w >> 24) & 1 or (w >> 21) & 1: return None
+    op = (w >> 12) & 15; size = (w >> 10) & 3
+    t = {0: (1, 4), 2: (4, 1), 4: (1, 3), 6: (3, 1), 7: (1, 1), 8: (1, 2), 10: (2, 1)}.get(op)
+    if not t: return None
+    rpt, sel = t
+    if size == 3 and not Q and sel > 1: return None
+    eb = 8 << size; eby = eb // 8; n = (128 if Q else 64) // eb
+    s = '{ u64 a_=c->x[%d]; ' % rn; off = 0
+    for r in range(rpt):
+        for e in range(n):
+            for k in range(sel):
+                v = (rt + r + k) & 31
+                if L: s += 'c->v[%d].%s[%d]=%s(a_+%d); ' % (v, _UT[size], e, _RDM[size], off)
+                else: s += '%s(a_+%d,c->v[%d].%s[%d]); ' % (_WRM[size], off, v, _UT[size], e)
+                off += eby
+    if L and not Q:
+        for r in range(rpt):
+            for k in range(sel): s += 'c->v[%d].d[1]=0; ' % ((rt + r + k) & 31)
+    if post: s += 'c->x[%d]=a_+%s; ' % (rn, str(off) if rm == 31 else 'c->x[%d]' % rm)
+    return s + '}'
+
+
 def fast_simd2(g):
     w = g.w
     Q = (w >> 30) & 1; U = (w >> 29) & 1; size = (w >> 22) & 3
     rd, rn, rm = w & 31, (w >> 5) & 31, (w >> 16) & 31
     # the same order as swr_simd's dispatcher: a word goes to the first group whose mask it matches
     if (w & 0x9F200400) == 0x0E200400: return _f_3same(w, Q, U, size, rd, rn, rm)
-    if (w & 0xDF200400) == 0x5E200400 or (w & 0x9F200C00) == 0x0E200000 or (w & 0xDF200C00) == 0x5E200000: return None
+    if (w & 0xDF200400) == 0x5E200400: return _f_3same_scalar(w, U, size, rd, rn, rm)
+    if (w & 0x9F200C00) == 0x0E200000 or (w & 0xDF200C00) == 0x5E200000: return None
     if (w & 0x9F3E0C00) == 0x0E200800: return _f_2misc(w, Q, U, size, rd, rn)
     if (w & 0xDF3E0C00) == 0x5E200800: return None
     if (w & 0x9F3E0C00) == 0x0E300800: return _f_across(w, Q, U, size, rd, rn)
-    if (w & 0xDF3E0C00) == 0x5E300800: return None
+    if (w & 0xDF3E0C00) == 0x5E300800: return _f_pairs(w, U, size, rd, rn)
     if (w & 0x9FE08400) == 0x0E000400: return None
     if (w & 0xFFE0FC00) == 0x5E000400:   # scalar DUP (MOV s/d/h/b, Vn.T[i])
         imm5 = (w >> 16) & 31; sz = 0
@@ -1248,18 +1392,10 @@ def fast_simd2(g):
             return 'c->v[%d].d[0]&=0x%XULL; c->v[%d].d[1]=%s;' % (rd, ~imm & 0xFFFFFFFFFFFFFFFF, rd, ('c->v[%d].d[1]&0x%XULL' % (rd, ~imm & 0xFFFFFFFFFFFFFFFF)) if Q else '0')
         if op and cmode not in (14, 15): imm = ~imm & 0xFFFFFFFFFFFFFFFF
         return 'c->v[%d].d[0]=0x%XULL; c->v[%d].d[1]=%s;' % (rd, imm, rd, ('0x%XULL' % imm) if Q else '0')
-    if (w & 0x9F800400) == 0x0F000400:   # shift by immediate: SHL only
-        immh = (w >> 19) & 15; immb = (w >> 16) & 7; op = (w >> 11) & 31
-        if not immh or U or op != 0x0A: return None
-        sz = 3
-        while sz >= 0 and not (immh >> sz) & 1: sz -= 1
-        eb = 8 << sz; sh = ((immh << 3) | immb) - eb
-        if sz == 3 and not Q: return None
-        n = (128 if Q else 64) // eb
-        s = '{ V128 a=c->v[%d], r; r.d[0]=0; r.d[1]=0; ' % rn
-        s += ''.join('r.%s[%d]=(%s)((u64)a.%s[%d]<<%d); ' % (_UT[sz], i, _UC[sz], _UT[sz], i, sh) for i in range(n))
-        return s + _tail(Q, rd)
-    if (w & 0xDF800400) == 0x5F000400 or (w & 0x9F000400) == 0x0F000000 or (w & 0xDF000400) == 0x5F000000: return None
+    if (w & 0x9F800400) == 0x0F000400:   # shift by immediate
+        return _f_shimm(w, Q, U, rd, rn)
+    if (w & 0xDF800400) == 0x5F000400 or (w & 0x9F000400) == 0x0F000000: return None
+    if (w & 0xDF000400) == 0x5F000000: return _f_elem_scalar(w, U, size, rd, rn)
     if (w & 0xBF208C00) == 0x0E000800:   # UZP / TRN / ZIP
         op = (w >> 12) & 7
         if (size == 3 and not Q) or (op & 3) == 0: return None
