@@ -64,7 +64,7 @@ u64 g_t0_ns(void){ return g_t0; }
 volatile int g_vt_on, g_rec_active; int g_opt_rec_smooth=1, g_opt_rec_fps=60;
 static PMutex g_vt_m; static int g_vt_mi;
 static u64 g_vt_ar, g_vt_av, g_vt_lastfr; static double g_vt_s=1.0, g_vt_fr=0;   /* anchor + rate */
-static volatile u64 g_vt_max;
+static volatile u64 g_vt_max; static volatile u32 g_vt_seq;   /* seqlock over the anchor, odd while it changes */
 
 static u64 guest_ns_raw(u64 r){ return g_vt_av+(u64)((double)(r-g_vt_ar)*g_vt_s); }
 
@@ -73,13 +73,22 @@ u64 guest_ns(void){
   /* (starfox) without the recording clock, CLOCK_MONOTONIC is already monotonic across threads: skip the shared CAS
      below. Star Fox's threads poll the tick nonstop and that one contended cache line was 32% of all samples on VM 102
      (perf, 11-17). SWR_VT_CAS=1 = always take it */
-  { static int cas=-1; if(cas<0) cas= getenv("SWR_VT_CAS")!=NULL; if(!g_vt_mi && !cas) return r; }
+  { static int cas=-1; if(cas<0) cas= getenv("SWR_VT_CAS")!=NULL; if(!g_vt_mi && !cas) return r;
+    /* (starfox) smooth clock without the mutex: the anchor (ar, av, rate) is read under a seqlock, written by vt_rebase.
+       The locked read made SWR_VT runs crawl at 3 FPS (every thread polls the tick). The value is continuous across a
+       rebase, so it stays monotonic without the shared CAS below; SWR_VT_CAS=1 = old locked path */
+    if(g_vt_mi && !cas){ u64 ar, av; double sc; u32 q;
+      for(;;){ q=__atomic_load_n(&g_vt_seq,__ATOMIC_ACQUIRE); if(q&1) continue;
+        ar=g_vt_ar; av=g_vt_av; sc=g_vt_s; __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if(__atomic_load_n(&g_vt_seq,__ATOMIC_RELAXED)==q) break; }
+      return av+(u64)((double)(r-ar)*sc); } }
   if(!g_vt_mi){ v=r; } else { pm_lock(&g_vt_m); v=guest_ns_raw(r); pm_unlock(&g_vt_m); }
   u64 m=__atomic_load_n(&g_vt_max,__ATOMIC_RELAXED);
   while(v>m){ if(__atomic_compare_exchange_n(&g_vt_max,&m,v,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) return v; }
   return m; }
 
-static void vt_rebase(u64 r, double s){ g_vt_av=guest_ns_raw(r); g_vt_ar=r; g_vt_s=s; }
+static void vt_rebase(u64 r, double s){ u64 av=guest_ns_raw(r);
+  __atomic_add_fetch(&g_vt_seq,1,__ATOMIC_ACQ_REL); g_vt_av=av; g_vt_ar=r; g_vt_s=s; __atomic_add_fetch(&g_vt_seq,1,__ATOMIC_RELEASE); }
 
 static void vt_frame(void);
 void swr_vt_frame(void){ vt_frame(); }

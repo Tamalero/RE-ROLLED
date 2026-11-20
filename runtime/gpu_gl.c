@@ -51,6 +51,7 @@ typedef struct { int kind; u64* ent; u32 n, syncpt, incs, wait_id, wait_val; u32
 
 #define QN 1024
 static Work q[QN]; static int qh, qt; static PMutex g_ql; static PCond g_qcv, g_qspace;
+static volatile u32 g_q_sync_done;   /* the last WK_SYNC the GPU thread reached (gpu_gl_drain) */
 
 static void q_push(Work* w){
   pm_lock(&g_ql); while(((qh+1)%QN)==qt) pc_wait(&g_qspace,&g_ql,1000000); q[qh]=*w; qh=(qh+1)%QN; pc_signal(&g_qcv); pm_unlock(&g_ql); }
@@ -4001,6 +4002,7 @@ static void gpu_thread(void* arg){ t_gpu_thread=1;
         if(!present_addr(w.addr,w.w,w.h)){ extern void vi_convert_cpu(u64 a, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, u32* out);
           u32* px=malloc((size_t)w.w*w.h*4); vi_convert_cpu(w.addr,w.w,w.h,w.n,(w.fmt>>8)&15,(w.fmt>>12)&15,w.fmt&0xFF,px); present_cpu(px,w.w,w.h); free(px); } g_frame++; g_skip_frame= frame_skip_count() && g_frame%(frame_skip_count()+1); gpu_evict_step(); frame_stats(); trace_frame(); break;
       case WK_DUMP: dump_rts(); g_tr_arm=1; break;
+      case WK_SYNC: __atomic_store_n(&g_q_sync_done,w.n,__ATOMIC_SEQ_CST); break;
       case WK_SHOT: do_screenshot(w.path[0]? w.path : NULL); __atomic_store_n(&g_shot_done,w.n,__ATOMIC_SEQ_CST); break;
     }
     g_gpu_busy+=plat_ns()-t_busy0;
@@ -4033,6 +4035,16 @@ u64 gpu_gl_screenshot(const char* path){
   Work k; memset(&k,0,sizeof k); k.kind=WK_SHOT; k.n=my; if(path) strncpy(k.path,path,255); q_push(&k);
   u64 t0=plat_ns(); while((i32)(__atomic_load_n(&g_shot_done,__ATOMIC_SEQ_CST)-my)<0 && plat_ns()-t0<30000000000ull) plat_sleep_ns(2000000);
   return g_last_shot_hash; }
+
+/* (starfox) wait until the GPU thread has run everything queued before this call (submits read guest memory only
+   when they run, so a CPU write after this is safe for them). 0 = done, 1 = timed out. Used by SWR_SYNC_HANDLES */
+int gpu_gl_drain(u64 timeout_ns){
+  if(!g_gl) return 0;
+  static volatile u32 seq; u32 my=__atomic_add_fetch(&seq,1,__ATOMIC_SEQ_CST);
+  Work k; memset(&k,0,sizeof k); k.kind=WK_SYNC; k.n=my; q_push(&k);
+  u64 t0=plat_ns(); u32 bo=0;
+  while((i32)(__atomic_load_n(&g_q_sync_done,__ATOMIC_SEQ_CST)-my)<0){ if(plat_ns()-t0>timeout_ns) return 1; plat_backoff(&bo); }
+  return 0; }
 
 void gpu_gl_dump_rts(void){ if(!g_gl) return; Work k; memset(&k,0,sizeof k); k.kind=WK_DUMP; q_push(&k); }
 

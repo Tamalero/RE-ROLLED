@@ -99,7 +99,14 @@ static void tu_rec_write(u32 i, u32 v){
 static void tu_barrier(Tu* t){   /* load the FIFO from SET_MME_MEM_ADDRESS (0x154/0x155), MME_DMA_READ_FIFOED (0x158) words */
   GpuChannel* ch=t->ch; u32 n=t->dma_count; if(!n) return; if(n>1024) n=1024;
   if(t->rec) g_tr.bad=1;   /* reads memory: not something to replay */
-  const u32* rg= t->comp? ch->rcomp : ch->r3d; u64 a=((u64)rg[0x154]<<32)|rg[0x155]; gmem_read(a,g_tu_fifo,(u64)n*4); t->p=g_tu_fifo; t->np=n; t->pi=0; t->dma_count=0; }
+  const u32* rg= t->comp? ch->rcomp : ch->r3d; u64 a=((u64)rg[0x154]<<32)|rg[0x155];
+  { static int fl=-1; if(fl<0) fl= getenv("SWR_MME_DMA_FLUSH")!=NULL; extern int g_edenvk_on; extern void edenvk_flush_gpu(u64,u64);
+    if(fl && g_edenvk_on) edenvk_flush_gpu(a,(u64)n*4); }
+  gmem_read(a,g_tu_fifo,(u64)n*4);
+  { static int lg=-1, nl; if(lg<0) lg= getenv("SWR_MME_DMA_LOG")!=NULL;   /* (starfox) what macros read from memory */
+    if(lg && nl<400){ nl++; LOG("mme dma: ch%u %s read %u words at %llx:",ch->id,t->comp? "compute" : "3d",n,(unsigned long long)a);
+      for(u32 i=0;i<n && i<10;i++) LOG(" %x",g_tu_fifo[i]); LOG("\n"); } }
+  t->p=g_tu_fifo; t->np=n; t->pi=0; t->dma_count=0; }
 static void tu_mthd(Tu* t, u32 m, u32 v){
   GpuChannel* ch=t->ch;
   if(m==0x158){ t->dma_count=v; (t->comp? ch->rcomp : ch->r3d)[m]=v; return; }   /* MME_DMA_READ_FIFOED */

@@ -631,6 +631,35 @@ static void hle_nvrm_trace(CPU* RESTRICT c, u64 entry){
     u64 lr2=c->x[30]; g_nt[k].f(c,entry);
     if(c->pc==lr2 && (u32)c->x[0]){ static int nm2, cap2=-1; if(cap2<0) cap2= getenv("SWR_FS_MISS_ALL")? 1000000 : sw2_cap(40); if(nm2<cap2){ nm2++; LOG("fs: %s %s -> %x (not there)\n",strstr(g_nt[k].nm,"OpenFile")? "OpenFile" : strstr(g_nt[k].nm,"OpenDirectory")? "OpenDirectory" : "GetEntryType",path,(u32)c->x[0]); } }
     return; }
+  /* (starfox) SWR_SYNC_HANDLES=1: nn::gs::external native sync handles for real. The game turns its NvRm fences
+     (syncpoint id, value) into "native sync handles" and back (NVN sync waits go through them). The SDK's own
+     conversion fails here (-1), and the fence fix below then reads every such fence back as "syncpoint 0 value 0",
+     i.e. already done: the CPU never waits for the GPU and rewrites per-frame buffers (the effect vertex ring) while
+     Eden still has to draw them -> another effect's index list inside a vertex buffer, giant triangles, white-outs.
+     Here a handle (0x5Fxxxxxx) remembers the fence, and the reverse returns it, so the game's waits block until the
+     GPU thread really reached it */
+  { static int sh=-1; if(sh<0){ const char* e=getenv("SWR_SYNC_HANDLES"); sh= e? atoi(e) : 0; }
+    if(sh){
+      enum { NSH=65536 }; static u32 hid[NSH], hval[NSH]; static volatile u32 hnext;
+      if(sh==1 && strstr(g_nt[k].nm,"GetNativeSyncHandleFromNvRmFence") && guest_ok(a0,8)){
+        u32 id=gr32(a0), val=gr32(a0+4);
+        if(id<256){ u32 i=__atomic_fetch_add(&hnext,1,__ATOMIC_RELAXED)%NSH; hid[i]=id; hval[i]=val;
+          static int nl; if(nl++<6){ LOG("sync: fence %u/%x -> native handle %x | x0..x3 %llx %llx %llx %llx | [x0]",id,val,0x5F000000u|i,
+            (unsigned long long)a0,(unsigned long long)a1,(unsigned long long)a2,(unsigned long long)a3);
+            for(int w=0;w<12;w++) LOG(" %x",gr32(a0+4*w)); if(guest_ok(a1,32)){ LOG(" | [x1]"); for(int w=0;w<8;w++) LOG(" %x",gr32(a1+4*w)); } LOG("\n"); }
+          c->x[0]=0x5F000000u|i; c->pc=c->x[30]; return; } }
+      /* =2: the A/B test without decoding the fence: before the game reads a slot's fence back (to know the GPU is
+         done with that slot's buffers), wait until the GPU thread has run everything submitted so far */
+      if(sh==2 && strstr(g_nt[k].nm,"GetNvRmFenceFromNativeSyncHandle")){
+        extern int gpu_gl_drain(u64); static u64 nw, nto; nw++; if(gpu_gl_drain(500000000ull)) nto++;
+        if(nw%600==1) LOG("sync: %llu fence reads drained the GPU queue first (%llu timed out)\n",(unsigned long long)nw,(unsigned long long)nto); }
+      if(sh==1 && strstr(g_nt[k].nm,"GetNvRmFenceFromNativeSyncHandle") && guest_ok(a0,4)){
+        u32 h=gr32(a0);
+        { static int nr; if(nr++<6){ LOG("sync: from-handle call x0..x3 %llx %llx %llx %llx x8 %llx | [x0]",(unsigned long long)a0,(unsigned long long)a1,
+            (unsigned long long)a2,(unsigned long long)a3,(unsigned long long)c->x[8]); for(int w=0;w<8;w++) LOG(" %x",gr32(a0+4*w)); LOG("\n"); } }
+        if((h&0xFF000000u)==0x5F000000u){ u32 i=h&0xFFFFFFu; if(i<NSH){
+          static int nl; if(nl++<6) LOG("sync: native handle %x -> fence %u/%x\n",h,hid[i],hval[i]);
+          c->x[0]=(u64)hid[i]|((u64)hval[i]<<32); c->pc=c->x[30]; return; } } } } }
   if(!strcmp(g_nt[k].nm,"NvRmMemGetFd") && !(u32)a0){ u64 tex=c->x[21], pool= guest_ok(tex+16,8)? gr64(tex+16) : 0;
     static int nd; if(nd<8){ nd++; LOG("nvrm: NvRmMemGetFd of handle 0 (lr %llx): texture %llx, pool %llx\n",(unsigned long long)c->x[30],(unsigned long long)tex,(unsigned long long)pool); dump_words("texture",tex,0x80); dump_words("pool",pool,0x100); }
     u32 id= nmh_scan(pool); if(!id) id=nmh_scan(tex);

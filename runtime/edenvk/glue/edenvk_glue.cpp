@@ -275,6 +275,22 @@ void edenvk_map(u64 gva, u64 cpu, u64 size) {
     }
 }
 
+/* (starfox) SWR_MME_DMA_FLUSH: before a macro reads its parameters from memory (MME_DMA_READ_FIFOED: indirect draw
+   counts, often written by a GPU compute pass), have Eden write back what the GPU changed in that range, so the read
+   sees the current values and not the guest copy from before the dispatch */
+void edenvk_flush_gpu(u64 gva, u64 size) {
+    if (!g) return;
+    std::scoped_lock lock_{g->lk};
+    try {
+        auto* r = g->gpu->Renderer().ReadRasterizer();
+        for (u64 off = 0; off < size; ) {
+            const u64 pg = (gva + off) & ~u64{0xFFF}; const u64 end = std::min(gva + size, pg + 0x1000);
+            if (const auto c = g->gmmu->GpuToCpuAddress(gva + off)) r->FlushRegion(*c, end - (gva + off), VideoCommon::CacheType::All);
+            off = end - gva;
+        }
+    } catch (const std::exception& ex_) { swr_evk_exc(__func__, ex_.what()); } catch (...) { swr_evk_exc(__func__, "?"); }
+}
+
 void edenvk_unmap(u64 gva, u64 size) {
     if (!g) return;
     std::scoped_lock l{g->lk};

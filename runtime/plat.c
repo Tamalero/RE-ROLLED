@@ -765,6 +765,18 @@ void swr_dbg_soa(CPU* c){
       if(ok) for(int k=0;k<cnt;k++){ int bad=0; for(int i=0;i<3;i++){ u32 v; memcpy(&v,g_mem+p[i]+4ull*k,4); if((v&0x7f800000u)==0x7f800000u) bad=1; }
         if(!bad) continue; nfix++; for(int i=0;i<10;i++) memset(g_mem+p[i]+4ull*k,0,4); }
       if(nfix && g_ww_present>=lastp+300){ lastp=g_ww_present; fprintf(stderr,"nanfix: %llu vertices zeroed by present %llu\n",nfix,(unsigned long long)g_ww_present); } } }
+  /* SWR_DBG_SOA_LOG=<present>:<presents>: one line per builder call into that file-less stream ("soc"), written with a
+     single write() so threads don't interleave: present, destination (x1), vertex count (w7), w2-w6, how many of the
+     call's positions are inf/NaN and the first position. Matches effect draws' vertex buffers by address */
+  { static long long lf=-1, ll=0; if(lf<0){ const char* e=getenv("SWR_DBG_SOA_LOG"); if(!e || sscanf(e,"%lld:%lld",&lf,&ll)!=2){ lf=1ll<<60; ll=0; } }
+    if((long long)g_ww_present>=lf && (long long)g_ww_present<lf+ll && c->x[0]>=0x10000 && c->x[0]<(1ull<<40)){
+      extern u8* g_mem; u64 p[3]; memcpy(p,g_mem+c->x[0],24); int cnt=(int)(u32)c->x[7], bad=0; float f0[3]={0};
+      if(cnt>0 && cnt<65536 && p[0]>=0x10000 && p[0]+4ull*cnt<(1ull<<40) && p[1]>=0x10000 && p[1]+4ull*cnt<(1ull<<40) && p[2]>=0x10000 && p[2]+4ull*cnt<(1ull<<40)){
+        for(int k=0;k<cnt;k++) for(int i=0;i<3;i++){ u32 v; memcpy(&v,g_mem+p[i]+4ull*k,4); if((v&0x7f800000u)==0x7f800000u){ bad++; break; } }
+        for(int i=0;i<3;i++) memcpy(&f0[i],g_mem+p[i],4); }
+      char b[256]; int m=snprintf(b,sizeof b,"soc p%llu dst=%llx n=%d w2=%d w3=%d w4=%d w5=%d w6=%d nan=%d first=%g,%g,%g\n",(unsigned long long)g_ww_present,
+        (unsigned long long)c->x[1],cnt,(int)c->x[2],(int)c->x[3],(int)c->x[4],(int)c->x[5],(int)c->x[6],bad,f0[0],f0[1],f0[2]);
+      if(m>0 && write(2,b,(size_t)m)<0){} } }
   static long long from=-1, len=0; static int n;
   if(from<0){ const char* e=getenv("SWR_DBG_SOA"); if(!e || sscanf(e,"%lld:%lld",&from,&len)!=2){ from=1ll<<60; len=0; } }
   if((long long)g_ww_present<from || (long long)g_ww_present>=from+len || n>=600) return;
