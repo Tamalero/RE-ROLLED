@@ -111,6 +111,8 @@ static void audio_output_worker(void* unused){
     float pcm[SWR_AUDIO_FRAMES*2];
     pm_lock(&queue_lock); swr_aq_render(&output_queue,pcm,SWR_AUDIO_FRAMES,g_opt_audio_slowdown); pm_unlock(&queue_lock);
     host_write(pcm,SWR_AUDIO_FRAMES);
+    { static int sy=-1; static unsigned long long it; if(sy<0) sy= getenv("SWR_AUDIO_SYNC")!=NULL;   /* (starfox) sync diagnostics */
+      if(sy && ++it%1000==0){ extern double swr_game_speed(void); LOG("audio sync: game speed %.2f, playback rate %.2f, queued %u frames\n",swr_game_speed(),output_queue.rate,output_queue.count); } }
     next+=5000000ull;
     /* scheduling a late device packet never moves the source cursor */
     now=plat_ns(); if(now>next+20000000ull) next=now;

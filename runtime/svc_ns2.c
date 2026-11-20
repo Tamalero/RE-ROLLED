@@ -279,9 +279,10 @@ static int vi2_present(Vi2* v, Vi2Client* s, IpcCtx* c){
   u32 w=(im->pref[2]&0xFFFF)+1, h=(im->pref[2]>>16)+1, pitch=im->pref[5]*64;
   u64 a=nvmap_addr(im->mem); if(!a) return K_NOTFOUND;
   { static u64 pk=~0ull; static int np; if(pk==~0ull){ const char* e=getenv("SWR_PEEK"); pk= e? strtoull(e,NULL,16) : 0; }   /* debug: guest words at a GPU address, each present */
-    { static u32 fw; static int done; if(!done && np==30){ done=1; const char* e=getenv("SWR_FIND"); if(e){ fw=(u32)strtoul(e,NULL,16); int hits=0;   /* debug: where a u32 sits in guest memory */
-        for(u64 a=0x10000; a<(1ull<<39) && hits<24;){ MemBlock b; mem_query(a,&b); if(!b.size) break; u64 n=b.addr+b.size; if(n<=a) break;
-          if(b.state!=MS_FREE && b.perm){ const u32* w=(const u32*)GP(b.addr); for(u64 i=0;i<b.size/4 && hits<24;i++) if(w[i]==fw){ hits++; LOG("find %08x at %llx\n",fw,(unsigned long long)(b.addr+i*4)); } }
+    { static u32 fw; static int done, nf, fa=-1; if(fa<0){ const char* e2=getenv("SWR_FIND_AT"); fa= e2? atoi(e2) : 30; } nf++;   /* (starfox) SWR_FIND_AT=<present>, no SWR_PEEK needed */
+      if(!done && nf==fa){ done=1; const char* e=getenv("SWR_FIND"); if(e){ fw=(u32)strtoul(e,NULL,16); int hits=0;   /* debug: where a u32 sits in guest memory */
+        for(u64 a=0x10000; a<(1ull<<39) && hits<200;){ MemBlock b; mem_query(a,&b); if(!b.size) break; u64 n=b.addr+b.size; if(n<=a) break;
+          if(b.state!=MS_FREE && b.perm){ const u32* w=(const u32*)GP(b.addr); for(u64 i=0;i<b.size/4 && hits<200;i++) if(w[i]==fw){ hits++; LOG("find %08x at %llx\n",fw,(unsigned long long)(b.addr+i*4)); } }
           a=n; } LOG("find %08x: %d hits\n",fw,hits); } } }
     { static int done; if(!done && np==25){ const char* e=getenv("SWR_DUMPMEM"); if(e){ done=1; u64 da=strtoull(e,NULL,16), dn=4u<<20; extern u64 gmmu_translate(u64); u64 c0=gmmu_translate(da);   /* debug: 4 MB of guest memory at a GPU address */
         if(c0){ FILE* f=fopen("captures/memdump.bin","wb"); if(f){ fwrite(GP(c0),1,dn,f); fclose(f); LOG("dumped 4 MB at %llx\n",(unsigned long long)da); } } } } }

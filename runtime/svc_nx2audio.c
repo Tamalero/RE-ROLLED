@@ -89,7 +89,13 @@ static void pump_thread(void* arg){ (void)arg;
     pump_once(mix);
     for(int k=0;k<BLOCK*2;k++){ if(mix[k]>1.f) mix[k]=1.f; else if(mix[k]<-1.f) mix[k]=-1.f; }
     t+=5000000ull; swr_audio_submit_at(mix,BLOCK,t);   /* blocks while the output queue is full */
-    next+=5000000ull; u64 now=plat_ns(); if(now<next) plat_sleep_ns((i64)(next-now)); else if(now>next+50000000ull) next=now; } }
+    /* (starfox) SWR_AUDIO_SYNC=1|2: a block of game audio every 5 ms / game speed, so the game's audio engine runs at the
+       picture's pace when the frame rate is below the game's step rate (main.c swr_game_speed); the output queue then
+       plays the slower stream (=1 slowed down, =2 time-stretched, pitch kept) */
+    { static int sync=-1; if(sync<0){ const char* e=getenv("SWR_AUDIO_SYNC"); sync= e? atoi(e) : 0; }
+      u64 step=5000000ull; if(sync){ extern double swr_game_speed(void); double sp=swr_game_speed(); step=(u64)(5000000.0/sp); }
+      next+=step; }
+    u64 now=plat_ns(); if(now<next) plat_sleep_ns((i64)(next-now)); else if(now>next+50000000ull) next=now; } }
 
 static void pump_start(void){ if(g_pump_started) return; g_pump_started=1;
   if(plat_thread(pump_thread,NULL,256*1024)){ g_pump_started=0; WARN("sysmix: the output thread did not start\n"); } else LOG("sysmix: output thread started (240 frames every 5 ms)\n"); }

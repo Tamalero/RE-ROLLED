@@ -106,6 +106,19 @@ static void vt_frame(void){
   { static double fs=-1; if(fs<0){ const char* e=getenv("SWR_VT_SCALE"); fs= e? atof(e) : 0; } if(g_vt_on && fs>0) s=fs; }   /* test hook: force the clock rate */
   vt_rebase(r,s); pm_unlock(&g_vt_m); }
 
+/* (starfox) game speed for audio sync: Star Fox's cutscenes advance a fixed step per presented frame (1/30 s), so at
+   20 FPS the picture runs at 2/3 speed while the audio engine, paced by the output device, runs in real time (voices
+   and music ahead of the picture). swr_game_speed() = min(1, (1/SWR_AUDIO_SYNC_FPS) / smoothed frame time), used by
+   the Switch 2 mixer (svc_nx2audio.c) under SWR_AUDIO_SYNC to run the game's audio at the picture's pace */
+static volatile double g_speed=1.0;
+void swr_speed_tick(void){
+  static u64 last; static double ema; static double step=-1;
+  if(step<0){ const char* e=getenv("SWR_AUDIO_SYNC_FPS"); double f= e? atof(e) : 30.0; if(f<10) f=10; step=1.0/f; }
+  u64 now=plat_ns(); if(last){ double dt=(double)(now-last)/1e9; if(dt>0.25) dt=0.25;   /* a long stall (loading) isn't game time */
+    ema= ema>0? ema*0.9+dt*0.1 : dt; double sp=step/ema; if(sp>1) sp=1; if(sp<0.2) sp=0.2; g_speed=sp; }
+  last=now; }
+double swr_game_speed(void){ return g_speed; }
+
 void vt_set(int on){
   if(!g_vt_mi){ pm_init(&g_vt_m); u64 r=plat_ns()-g_t0; g_vt_ar=r; g_vt_av=r; g_vt_s=1.0; g_vt_mi=1; }
   pm_lock(&g_vt_m); vt_rebase(plat_ns()-g_t0,1.0); g_vt_fr=0; g_vt_lastfr=0; pm_unlock(&g_vt_m);
@@ -372,6 +385,7 @@ void vi_show_addr(u64 a, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt){
   }
   { static int once; if(!once){ once=1; if(getenv("SWR_VT")) vt_set(1); } }   /* test smooth clock w/o recording */
   g_frames++; vt_frame();
+  { extern void swr_speed_tick(void); swr_speed_tick(); }
   /* fps_limit: 1 = 60, 30 = every other image skipped (the game still runs 60 steps a second) */
   /* in smooth recording the limiter has to count guest time and not real time, if not games that tick once per
      frame run sped up in the video */
