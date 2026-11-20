@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <ctime>
 #include <cerrno>
+#include <thread>
 #include "common/common_types.h"
 #ifdef _WIN32
 #include <windows.h>
@@ -217,34 +218,73 @@ void edenvk_dirty_scan(const std::function<void(PAddr, size_t)>& cb) {
 #else
         if (stats) { n_runs += runs_first.size(); for (size_t r = 0; r < runs_first.size(); ++r) n_walk += runs_last[r] - runs_first[r] + 1; }
         if (wp_mode == 1) {
-            static std::vector<page_region> vec(4096);
-            for (size_t r = 0; r < runs_first.size(); ++r) {
-                u64 start = reinterpret_cast<u64>(g_mem) + (runs_first[r] << PAGE_BITS);
-                const u64 end = reinterpret_cast<u64>(g_mem) + ((runs_last[r] + 1) << PAGE_BITS);
-                while (start < end) {
-                    pm_scan_arg a{};
-                    a.size = sizeof a;
-                    a.flags = PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC;
-                    a.start = start;
-                    a.end = end;
-                    a.vec = reinterpret_cast<u64>(vec.data());
-                    a.vec_len = vec.size();
-                    a.category_mask = PAGE_IS_WRITTEN;
-                    a.return_mask = PAGE_IS_WRITTEN;
-                    const long n = ioctl(pagemap_fd, PAGEMAP_SCAN, &a);
-                    if (n < 0) {   // a part that isn't registered (replaced mapping?): register it again, count it all written
-                        static int said; if (said < 4) { said++; logf_(0, "edenvk: write tracking: scan of %llx-%llx failed (%s)\n", (unsigned long long)(start - reinterpret_cast<u64>(g_mem)), (unsigned long long)(end - reinterpret_cast<u64>(g_mem)), strerror(errno)); }
-                        uffdio_register reg{};
-                        reg.range.start = start; reg.range.len = end - start; reg.mode = UFFDIO_REGISTER_MODE_WP;
-                        if (ioctl(uffd, UFFDIO_REGISTER, &reg)) {}
-                        for (u64 p = (start - reinterpret_cast<u64>(g_mem)) >> PAGE_BITS; p < ((end - reinterpret_cast<u64>(g_mem)) >> PAGE_BITS); ++p) emit(p);
-                        break;
+            // (starfox) SWR_EVK_SCAN_THREADS=N splits the walk over N threads (default 1): each scan walks ~575k cached pages to
+            // find ~30 written ones (3.3 ms on VM 102, ~80 scans a second on the GPU thread). Same result, but parallel scans
+            // fight in the kernel (write-protect + TLB flushes): on VM 102, 4 threads gave +2.7% FPS for ~2 extra cores, 2 gave nothing
+            static int nthr = -1;
+            if (nthr < 0) { const char* e = getenv("SWR_EVK_SCAN_THREADS"); nthr = e ? atoi(e) : 1; if (nthr < 1) nthr = 1; if (nthr > 16) nthr = 16; }
+            const u64 base = reinterpret_cast<u64>(g_mem);
+            struct Seg { u64 start, end; };
+            u64 total = 0;
+            for (size_t r = 0; r < runs_first.size(); ++r) total += runs_last[r] - runs_first[r] + 1;
+            const int nt = total < 16384 ? 1 : nthr;   // small walks: not worth a thread
+            std::vector<std::vector<Seg>> parts(nt);
+            {
+                const u64 per = (total + nt - 1) / nt; int k = 0; u64 have = 0;
+                for (size_t r = 0; r < runs_first.size(); ++r) {
+                    u64 p = runs_first[r];
+                    const u64 last = runs_last[r];
+                    while (p <= last) {
+                        u64 take = last - p + 1;
+                        if (k < nt - 1 && have + take > per) take = per - have;
+                        parts[k].push_back({base + (p << PAGE_BITS), base + ((p + take) << PAGE_BITS)});
+                        p += take; have += take;
+                        if (k < nt - 1 && have >= per) { ++k; have = 0; }
                     }
-                    for (long i = 0; i < n; ++i)
-                        for (u64 p = (vec[i].start - reinterpret_cast<u64>(g_mem)) >> PAGE_BITS; p < ((vec[i].end - reinterpret_cast<u64>(g_mem)) >> PAGE_BITS); ++p) emit(p);
-                    if (a.walk_end <= start || a.walk_end >= end) break;
-                    start = a.walk_end;   // the vector filled up: go on from where it stopped
                 }
+            }
+            struct Res { std::vector<std::pair<u64, u64>> hits, failed; };
+            std::vector<Res> res(nt);
+            auto work = [&](int k) {
+                std::vector<page_region> vec(4096);
+                for (const Seg& sg : parts[k]) {
+                    u64 start = sg.start;
+                    const u64 end = sg.end;
+                    while (start < end) {
+                        pm_scan_arg a{};
+                        a.size = sizeof a;
+                        a.flags = PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC;
+                        a.start = start;
+                        a.end = end;
+                        a.vec = reinterpret_cast<u64>(vec.data());
+                        a.vec_len = vec.size();
+                        a.category_mask = PAGE_IS_WRITTEN;
+                        a.return_mask = PAGE_IS_WRITTEN;
+                        const long n = ioctl(pagemap_fd, PAGEMAP_SCAN, &a);
+                        if (n < 0) { res[k].failed.emplace_back(start, end); break; }
+                        for (long i = 0; i < n; ++i) res[k].hits.emplace_back(vec[i].start, vec[i].end);
+                        if (a.walk_end <= start || a.walk_end >= end) break;
+                        start = a.walk_end;   // the vector filled up: go on from where it stopped
+                    }
+                }
+            };
+            std::vector<std::thread> th;
+            for (int k = 1; k < nt; ++k) th.emplace_back(work, k);
+            work(0);
+            for (auto& t : th) t.join();
+            for (int k = 0; k < nt; ++k) {   // parts are in address order, so the emits stay sorted
+                for (auto& [fs, fe] : res[k].failed) {   // a part that isn't registered (replaced mapping?): register it again, count it all written
+                    static int said; if (said < 4) { said++; logf_(0, "edenvk: write tracking: scan of %llx-%llx failed\n", (unsigned long long)(fs - base), (unsigned long long)(fe - base)); }
+                    uffdio_register reg{};
+                    reg.range.start = fs; reg.range.len = fe - fs; reg.mode = UFFDIO_REGISTER_MODE_WP;
+                    if (ioctl(uffd, UFFDIO_REGISTER, &reg)) {}
+                }
+                // hits and failed ranges of one part, merged in address order
+                std::vector<std::pair<u64, u64>> all = res[k].hits;
+                all.insert(all.end(), res[k].failed.begin(), res[k].failed.end());
+                std::sort(all.begin(), all.end());
+                for (auto& [hs, he] : all)
+                    for (u64 p = (hs - base) >> PAGE_BITS; p < ((he - base) >> PAGE_BITS); ++p) emit(p);
             }
             self_pages.clear();
         } else {
