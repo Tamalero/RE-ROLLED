@@ -134,10 +134,16 @@ static void vsync_tick_vt(void){
   u64 v=guest_ns(); if(!next) next=v;
   if(v>=next){ vi_vsync_tick(); next+=16666667ull; if(v>next+50000000ull) next=v; } }
 
+/* The system counter (CNTVCT/CNTPCT, svc GetSystemTick) runs at 19.2 MHz on the Switch 1 and 31.25 MHz on the Switch 2.
+   Switch 2 SDKs convert ticks at 31.25 MHz whatever CNTFRQ says (Hookshot: the SDK checks GetSystemTickFrequency against
+   31250000), so a 19.2 MHz counter made every measured span 1.63x too short: Star Fox's 30 FPS frame limiter slept until
+   54.2 ms had passed (18.4 FPS, the "0.6x" cutscenes and audio drift). SWR_TICK_19M=1 = the old 19.2 MHz everywhere */
+static int tick_sw2(void){ static int v=-1; if(v<0){ if(!g_title_id) return 0; v= (g_title_id>>56)==0x04 && !getenv("SWR_TICK_19M"); if(v) LOG("timer: system counter at 31.25 MHz (Switch 2)\n"); } return v; }
+u64 swr_tick_hz(void){ return tick_sw2()? 31250000ull : 19200000ull; }
 static u64 rt_ticks(void){
   { static int on=-1; if(on<0) on= getenv("SWR_TICK_CALLERS")!=NULL;   /* (starfox) which game functions read the counter */
     if(on){ extern int backtrace(void**,int); void* f[6]; int k=backtrace(f,6); extern void swr_tick_caller(void*,void*); if(k>=3) swr_tick_caller(f[2],k>=4? f[3] : 0); } }
-  return (u64)((double)guest_ns()*0.0192); }
+  return tick_sw2()? guest_ns()/32 : (u64)((double)guest_ns()*0.0192); }
 
 void swr_fpcr_apply(CPU* c){
 #if defined(__aarch64__)

@@ -52,7 +52,7 @@ typedef struct RtAPI {
   void (*svc)(struct CPU* c, u32 imm);
   void (*undef)(struct CPU* c, u64 pc, u32 w);
   void (*note_hint)(u64 pc);
-  u64  (*ticks)(void);               /* CNTVCT @ 19.2 MHz */
+  u64  (*ticks)(void);               /* CNTVCT @ 19.2 MHz (31.25 MHz for Switch 2 titles, main.c swr_tick_hz) */
   void (*brk)(struct CPU* c, u64 pc, u32 imm);
   void (*fpcr_changed)(struct CPU* c);
   void (*sev)(void);

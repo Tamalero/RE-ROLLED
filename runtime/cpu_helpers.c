@@ -317,7 +317,7 @@ u64 swr_mrs(CPU* c, u32 r){
     case SYSREG(3,3,4,2,0): return get_nzcv(c);
     case SYSREG(3,3,4,4,0): return c->fpcr;
     case SYSREG(3,3,4,4,1): return c->fpsr;
-    case SYSREG(3,3,14,0,0): return 19200000;
+    case SYSREG(3,3,14,0,0): { extern u64 swr_tick_hz(void); return swr_tick_hz(); }   /* CNTFRQ: 31.25 MHz on Switch 2 (main.c) */
     case SYSREG(3,3,14,0,1): case SYSREG(3,3,14,0,2): return c->rt->ticks();
     case SYSREG(3,3,0,0,7): return 4;              /* DCZID = 64 bytes */
     case SYSREG(3,3,0,0,1): return 0x8444C004u;    /* CTR_EL0 (A57) */
