@@ -7,6 +7,7 @@
    record the draws and dispatches for its Vulkan rasterizer. Guest memory is one block (g_mem + address), so a device
    address here is the guest CPU address. */
 #include <chrono>
+#include <list>
 #include <filesystem>
 #include "common/fs/path_util.h"
 #include <cmath>
@@ -238,10 +239,9 @@ int edenvk_start(int type, void* display, void* surface, u32 w, u32 h) {
         // saved with its shader environment to ~/.local/share/eden/shader/<title id>/vulkan.bin, and the next start rebuilds
         // them all on worker threads here, before the game runs. Without it each new scene translated and built its pipelines
         // on the GPU thread: ~25% of the 165-200 ms stalls at Star Fox's camera cuts (VM 102, perf 11-20).
-        // OFF by default (SWR_EVK_DISK_CACHE=1 = on): reloading Star Fox's saved environments decodes garbage ("Invalid insn
-        // 0xffff...", then Shader::LogicError out of bounds) - the saved code range doesn't match how Switch 2 programs are
-        // addressed (program_region 0). Saving works; loading needs that fixed first
-        if (const char* e = getenv("SWR_EVK_DISK_CACHE"); e && e[0] == '1') {
+        // On by default (SWR_EVK_DISK_CACHE=0 = off). Each saved environment carries its lowered Switch 2 program's sm86.c data
+        // (SwrBlobExport/Import, "SWR2"): without it the reload decoded garbage. VM 102: cut stalls 108/187/159/82 ms -> gone/87/92/gone
+        if (const char* e = getenv("SWR_EVK_DISK_CACHE"); !e || e[0] != '0') {
             extern u64 g_title_id;
             Settings::values.use_disk_shader_cache.SetValue(true);
             {   // in the game's folder, next to its own shader_cache (Eden's CreateDir isn't recursive: ~/.cache/eden didn't exist)
@@ -873,6 +873,7 @@ int edenvk_shader_blob(u64 gpu_addr, int has_sph, const u8** data, size_t* size)
    (Ampere byte offsets), targets = byte offsets in the blob */
 int edenvk_brx(const u8* blob, u32 brx_word, int is_ret, u32 (*rd)(void*, u32, u32), void* ctx, u32* keys, u32* targets, int max) {
     if (!g) return -1;
+    std::scoped_lock l_{g->lk};   // (starfox) pipeline-cache workers translate loaded programs on other threads
     auto it = g->by_data.find(blob);
     if (it == g->by_data.end()) return -1;
     const Glue::Blob& b = *it->second;
@@ -916,6 +917,7 @@ int edenvk_brx(const u8* blob, u32 brx_word, int is_ret, u32 (*rd)(void*, u32, u
 
 int edenvk_blob_texbank(const u8* blob) {
     if (!g) return -1;
+    std::scoped_lock l_{g->lk};
     auto it = g->by_data.find(blob);
     return it == g->by_data.end() ? -1 : it->second->tex_bank;
 }
@@ -926,3 +928,41 @@ u64 edenvk_stage_base(int stage, u64 base_addr) {
 }
 
 } // extern "C"
+
+// (starfox) Eden's pipeline disk cache: a lowered Switch 2 program needs its sm86.c data (Ampere -> blob word map, RET
+// points, BRX bases, texture bank) to be translated again from the file, so it is saved with the shader environment
+// (shader_environment.cpp, "SWR2") and a loaded one is registered here like a live blob
+namespace VideoCommon {   // (declared in video_core/shader_environment.cpp)
+bool SwrBlobExport(const u8* blob, std::vector<u32>& meta) {
+    if (!g) return false;
+    std::scoped_lock l_{g->lk};   // Eden's serialization thread
+    auto it = g->by_data.find(blob);
+    if (it == g->by_data.end()) return false;
+    const Glue::Blob& b = *it->second;
+    meta.clear();
+    meta.push_back(static_cast<u32>(b.has_sph)); meta.push_back(static_cast<u32>(b.tex_bank));
+    meta.push_back(static_cast<u32>(b.nmap.size())); meta.insert(meta.end(), b.nmap.begin(), b.nmap.end());
+    meta.push_back(static_cast<u32>(b.rets.size())); meta.insert(meta.end(), b.rets.begin(), b.rets.end());
+    meta.push_back(static_cast<u32>(b.brxb.size())); for (auto& [i, bs] : b.brxb) { meta.push_back(i); meta.push_back(bs); }
+    return true;
+}
+const u8* SwrBlobImport(const u8* data, size_t size, const std::vector<u32>& meta) {
+    if (!g || meta.size() < 5) return nullptr;
+    static std::mutex m; std::scoped_lock l{m};   // the loader's worker threads come here
+    static std::list<Glue::Blob> loaded;
+    Glue::Blob& b = loaded.emplace_back();
+    b.hash = 0; b.data.assign(data, data + size);
+    size_t k = 0;
+    b.has_sph = static_cast<int>(meta[k++]); b.tex_bank = static_cast<int>(meta[k++]);
+    const u32 nn = meta[k++]; if (k + nn > meta.size()) return nullptr; b.nmap.assign(meta.begin() + k, meta.begin() + k + nn); k += nn;
+    if (k >= meta.size()) return nullptr;
+    const u32 nr = meta[k++]; if (k + nr > meta.size()) return nullptr; b.rets.assign(meta.begin() + k, meta.begin() + k + nr); k += nr;
+    if (k >= meta.size()) return nullptr;
+    const u32 nb = meta[k++]; if (k + 2 * nb > meta.size()) return nullptr;
+    for (u32 q = 0; q < nb; ++q) b.brxb.emplace_back(meta[k + 2 * q], meta[k + 2 * q + 1]);
+    std::scoped_lock gl{g->lk};
+    g->by_data[b.data.data()] = &b;
+    return b.data.data();
+}
+} // namespace VideoCommon
+

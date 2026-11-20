@@ -144,6 +144,8 @@ std::array<u32, 3> GenericEnvironment::WorkgroupSize() const {
 
 // SwitchRecomp glue (edenvk_glue.cpp): the lowered program for an Ampere one, or nothing
 extern "C" int edenvk_blob_texbank(const u8* blob);
+bool SwrBlobExport(const u8* blob, std::vector<u32>& meta);
+const u8* SwrBlobImport(const u8* data, size_t size, const std::vector<u32>& meta);
 extern "C" int edenvk_shader_blob(u64 gpu_addr, int has_sph, const u8** data, size_t* size);
 
 void GenericEnvironment::SwrAttach(int has_sph) {
@@ -281,6 +283,17 @@ void GenericEnvironment::Serialize(std::ofstream& file) const {
             file.write(reinterpret_cast<const char*>(&gp_passthrough_mask),
                        sizeof(gp_passthrough_mask));
         }
+    }
+    {   // SwitchRecomp: the lowered Switch 2 program's sm86.c data ("SWR2", blob size, metadata words; size 0 = Maxwell code)
+        std::vector<u32> meta;
+        const u32 magic = 0x32525753u;
+        const u32 bsize = (swr_blob && SwrBlobExport(swr_blob, meta)) ? static_cast<u32>(swr_blob_size) : 0;
+        if (!bsize) meta.clear();
+        const u32 nmeta = static_cast<u32>(meta.size());
+        file.write(reinterpret_cast<const char*>(&magic), sizeof(magic))
+            .write(reinterpret_cast<const char*>(&bsize), sizeof(bsize))
+            .write(reinterpret_cast<const char*>(&nmeta), sizeof(nmeta));
+        if (nmeta) file.write(reinterpret_cast<const char*>(meta.data()), nmeta * sizeof(u32));
     }
 }
 
@@ -568,6 +581,18 @@ void FileEnvironment::Deserialize(std::ifstream& file) {
         initial_offset = sizeof(sph);
         if (stage == Shader::Stage::Geometry) {
             file.read(reinterpret_cast<char*>(&gp_passthrough_mask), sizeof(gp_passthrough_mask));
+        }
+    }
+    {   // SwitchRecomp: see GenericEnvironment::Serialize
+        u32 magic{}, bsize{}, nmeta{};
+        file.read(reinterpret_cast<char*>(&magic), sizeof(magic))
+            .read(reinterpret_cast<char*>(&bsize), sizeof(bsize))
+            .read(reinterpret_cast<char*>(&nmeta), sizeof(nmeta));
+        if (magic != 0x32525753u || nmeta > (1u << 24)) throw Shader::LogicError("Bad Switch 2 shader cache entry");
+        std::vector<u32> meta(nmeta);
+        if (nmeta) file.read(reinterpret_cast<char*>(meta.data()), nmeta * sizeof(u32));
+        if (bsize && bsize <= code.size() * sizeof(u64)) {
+            swr_blob_ptr = SwrBlobImport(reinterpret_cast<const u8*>(code.data()), bsize, meta);
         }
     }
     is_proprietary_driver = texture_bound == 2;

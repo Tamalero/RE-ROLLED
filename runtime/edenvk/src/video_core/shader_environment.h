@@ -208,7 +208,11 @@ public:
 
     void Dump(u64 pipeline_hash, u64 shader_hash) override;
 
+    /// SwitchRecomp: a loaded lowered Switch 2 program, registered with the glue (edenvk_glue.cpp SwrBlobImport)
+    [[nodiscard]] const unsigned char* SwrBlob() const override { return swr_blob_ptr; }
+
 private:
+    const unsigned char* swr_blob_ptr{};
     std::vector<u64> code;
     ::Common::unordered_map<u32, Shader::TextureType> texture_types;
     ::Common::unordered_map<u32, Shader::TexturePixelFormat> texture_pixel_formats;
