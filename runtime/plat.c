@@ -450,7 +450,28 @@ int plat_text_input(const u16* def, u16* out, int max){
 
 void pm_init(PMutex* m){ pthread_mutex_init(&m->l,NULL); }
 
-void pm_lock(PMutex* m){ pthread_mutex_lock(&m->l); }
+/* (starfox) SWR_LOCK_STATS=1: contended pm_lock waits per (lock, caller), top 20 every 5 s; swr_lock_note() also takes
+   other locks' waits (the Eden glue's mutex). Callers as offsets in the runtime binary (addr2line -e StarFox) */
+#define LS_N 1024
+static struct { const void* lk; void* ra; unsigned long long ns, n; const char* tag; } g_ls[LS_N]; static pthread_mutex_t g_ls_m=PTHREAD_MUTEX_INITIALIZER; static unsigned long long g_ls_t0;
+static int ls_on(void){ static int v=-1; if(v<0) v= getenv("SWR_LOCK_STATS")!=NULL; return v; }
+static unsigned long long ls_ns(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return (unsigned long long)ts.tv_sec*1000000000ull+(unsigned long long)ts.tv_nsec; }
+void swr_lock_note(const void* lk, void* ra, unsigned long long ns, const char* tag){
+  pthread_mutex_lock(&g_ls_m);
+  unsigned i=(unsigned)(((uintptr_t)lk*31u+(uintptr_t)ra)*0x9E3779B1u>>22)&(LS_N-1);
+  for(unsigned p=0;p<LS_N;p++,i=(i+1)&(LS_N-1)){ if(!g_ls[i].n){ g_ls[i].lk=lk; g_ls[i].ra=ra; g_ls[i].tag=tag; } if(g_ls[i].lk==lk && g_ls[i].ra==ra){ g_ls[i].ns+=ns; g_ls[i].n++; break; } }
+  unsigned long long now=ls_ns(); if(!g_ls_t0) g_ls_t0=now;
+  if(now-g_ls_t0>5000000000ull){ g_ls_t0=now; int idx[20], ni=0;
+    for(int k=0;k<20;k++){ int b=-1; for(int j=0;j<LS_N;j++){ if(!g_ls[j].n) continue; int u=0; for(int q=0;q<ni;q++) if(idx[q]==j) u=1; if(u) continue; if(b<0 || g_ls[j].ns>g_ls[b].ns) b=j; } if(b<0) break; idx[ni++]=b; }
+    fprintf(stderr,"lock stats (5 s, contended waits):\n");
+    for(int q=0;q<ni;q++){ int j=idx[q]; Dl_info d; unsigned long long off=0; const char* sn="?"; if(dladdr(g_ls[j].ra,&d)){ off=(unsigned long long)((char*)g_ls[j].ra-(char*)d.dli_fbase); if(d.dli_sname) sn=d.dli_sname; }
+      fprintf(stderr,"  %s lock %p from +%llx (%s): %.0f ms, %llu waits\n",g_ls[j].tag? g_ls[j].tag : "pm",g_ls[j].lk,off,sn,g_ls[j].ns/1e6,g_ls[j].n); }
+    memset(g_ls,0,sizeof g_ls); }
+  pthread_mutex_unlock(&g_ls_m); }
+void pm_lock(PMutex* m){
+  if(!ls_on()){ pthread_mutex_lock(&m->l); return; }
+  if(!pthread_mutex_trylock(&m->l)) return;
+  unsigned long long t0=ls_ns(); pthread_mutex_lock(&m->l); swr_lock_note(m,__builtin_return_address(0),ls_ns()-t0,NULL); }
 
 void pm_unlock(PMutex* m){ pthread_mutex_unlock(&m->l); }
 
@@ -958,4 +979,146 @@ int plat_addr_module(u64 a, char* name, int n, u64* off){ Dl_info di; if(!dladdr
 int plat_addr_base(u64 a, char* name, int n, u64* off){ Dl_info di; if(!dladdr((void*)(uintptr_t)a,&di) || !di.dli_fname) return 0;
   const char* b=strrchr(di.dli_fname,'/'); snprintf(name,n,"%s",b? b+1 : di.dli_fname); *off=a-(u64)(uintptr_t)di.dli_fbase; return 1; }
 int plat_text_input(const u16* def, u16* out, int max){ (void)def; (void)out; (void)max; return -1; }
+#endif
+
+#if !defined(_WIN32)
+/* (starfox, debug) SWR_STACK_SAMPLE=<thread name>,<name>...: a sampler thread signals those threads every 10 ms and the
+   handler records the native call stack (a thread blocked in a futex is interrupted, so blocked time shows where it
+   blocks); top stacks printed every 15 s. perf/gdb are blocked on the desktop (perf_event_paranoid, ptrace_scope) */
+#include <sys/syscall.h>
+#define SS_N 4096
+#define SS_D 10
+static struct { unsigned long long h; void* f[SS_D]; volatile unsigned n; } g_ss[SS_N];
+static volatile unsigned long long g_ss_total;
+#define SSR_N (1u<<18)
+static struct { volatile unsigned long long seq; int tid; void* f[SS_D]; } g_ssr[SSR_N]; static volatile unsigned long long g_ssr_w; static int g_ssr_on;
+static void ss_handler(int sig, siginfo_t* si, void* uc){ (void)sig; (void)si; (void)uc;
+  extern int backtrace(void**,int); void* f[SS_D+2]; int k=backtrace(f,SS_D+2); unsigned long long h=1469598103934665603ull;
+  for(int i=2;i<k;i++){ h^=(unsigned long long)(uintptr_t)f[i]; h*=1099511628211ull; }
+  unsigned j=(unsigned)(h>>40)&(SS_N-1);
+  for(unsigned p=0;p<SS_N;p++,j=(j+1)&(SS_N-1)){ unsigned long long cur=g_ss[j].h;
+    if(cur==h){ __atomic_add_fetch(&g_ss[j].n,1,__ATOMIC_RELAXED); break; }
+    if(!cur && __atomic_compare_exchange_n(&g_ss[j].h,&cur,h,0,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)){ for(int i=2;i<k && i-2<SS_D;i++) g_ss[j].f[i-2]=f[i]; __atomic_add_fetch(&g_ss[j].n,1,__ATOMIC_RELAXED); break; } }
+  __atomic_add_fetch(&g_ss_total,1,__ATOMIC_RELAXED);
+  if(g_ssr_on){ unsigned long long w=__atomic_fetch_add(&g_ssr_w,1,__ATOMIC_RELAXED); unsigned i=(unsigned)(w&(SSR_N-1));
+    g_ssr[i].tid=(int)syscall(SYS_gettid); for(int q=0;q<SS_D;q++) g_ssr[i].f[q]= q+2<k? f[q+2] : 0; __atomic_store_n(&g_ssr[i].seq,w+1,__ATOMIC_RELEASE); } }
+/* SWR_STACK_FILE=<path>: every sample as "S <thread name> <module>+<offset> ..." (leaf first), written by the sampler thread;
+   the game library's functions are hidden symbols, resolve offline with nm */
+static void ssr_flush(FILE* o){ static unsigned long long rd; unsigned long long w=__atomic_load_n(&g_ssr_w,__ATOMIC_ACQUIRE);
+  if(w-rd>SSR_N) rd=w-SSR_N;
+  for(;rd<w;rd++){ unsigned i=(unsigned)(rd&(SSR_N-1)); if(__atomic_load_n(&g_ssr[i].seq,__ATOMIC_ACQUIRE)!=rd+1) continue;
+    char p[64], nm[32]={0}; snprintf(p,sizeof p,"/proc/self/task/%d/comm",g_ssr[i].tid); FILE* f=fopen(p,"r"); if(f){ if(fgets(nm,sizeof nm,f)){} fclose(f); } nm[strcspn(nm,"\n")]=0; for(char* q=nm;*q;q++) if(*q==' ') *q='_';
+    fprintf(o,"S %s",nm[0]? nm : "?");
+    for(int q=0;q<SS_D && g_ssr[i].f[q];q++){ Dl_info d; if(dladdr(g_ssr[i].f[q],&d) && d.dli_fname){ const char* m=strrchr(d.dli_fname,'/'); m= m? m+1 : d.dli_fname;
+        fprintf(o," %s+%llx",m,(unsigned long long)((char*)g_ssr[i].f[q]-(char*)d.dli_fbase)); } else fprintf(o," ?+%llx",(unsigned long long)(uintptr_t)g_ssr[i].f[q]); }
+    fputc('\n',o); }
+  fflush(o); }
+static void ss_report(void){
+  unsigned long long tot=g_ss_total; if(!tot) return;
+  fprintf(stderr,"stack samples: %llu\n",tot);
+  int used[20]; int nu=0;
+  for(int r=0;r<20;r++){ int b=-1; for(int j=0;j<SS_N;j++){ if(!g_ss[j].n) continue; int u=0; for(int q=0;q<nu;q++) if(used[q]==j) u=1; if(u) continue; if(b<0 || g_ss[j].n>g_ss[b].n) b=j; } if(b<0) break; used[nu++]=b;
+    fprintf(stderr,"  %5.1f%%:",100.0*g_ss[b].n/tot);
+    for(int i=0;i<SS_D && g_ss[b].f[i];i++){ Dl_info d; if(dladdr(g_ss[b].f[i],&d) && d.dli_fname){ const char* m=strrchr(d.dli_fname,'/'); m= m? m+1 : d.dli_fname;
+        if(d.dli_sname) fprintf(stderr," %s:%s",m,d.dli_sname); else fprintf(stderr," %s+%llx",m,(unsigned long long)((char*)g_ss[b].f[i]-(char*)d.dli_fbase)); } else fprintf(stderr," %p",g_ss[b].f[i]); }
+    fprintf(stderr,"\n"); }
+  memset((void*)g_ss,0,sizeof g_ss); g_ss_total=0; }
+static void ss_thread(void* arg){ (void)arg;
+  const char* list=getenv("SWR_STACK_SAMPLE"); { extern int backtrace(void**,int); void* f[4]; backtrace(f,4); }
+  struct sigaction sa; memset(&sa,0,sizeof sa); sa.sa_sigaction=ss_handler; sa.sa_flags=SA_SIGINFO|SA_RESTART; sigaction(SIGRTMIN+5,&sa,NULL);
+  unsigned long long last=0; pid_t pid=getpid(); int self=(int)syscall(SYS_gettid), all= list[0]=='*';
+  FILE* raw=NULL; { const char* fp=getenv("SWR_STACK_FILE"); if(fp){ raw=fopen(fp,"w"); g_ssr_on= raw!=NULL; } } unsigned tick=0;
+  for(;;){ plat_sleep_ns(10000000); if(raw && ++tick%100==0) ssr_flush(raw);
+    DIR* d=opendir("/proc/self/task"); if(!d) continue; struct dirent* e;
+    while((e=readdir(d))){ if(e->d_name[0]=='.') continue; char p[64], nm[32]={0}; snprintf(p,sizeof p,"/proc/self/task/%s/comm",e->d_name);
+      FILE* f=fopen(p,"r"); if(!f) continue; if(fgets(nm,sizeof nm,f)){} fclose(f); nm[strcspn(nm,"\n")]=0;
+      char pat[40]; snprintf(pat,sizeof pat,",%s,",nm); char lst[512]; snprintf(lst,sizeof lst,",%s,",list);
+      if(atoi(e->d_name)==self) continue;
+      if(all || strstr(lst,pat)) syscall(SYS_tgkill,pid,atoi(e->d_name),SIGRTMIN+5); }
+    closedir(d);
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); unsigned long long now=(unsigned long long)ts.tv_sec;
+    if(!last) last=now; if(now-last>=15){ last=now; ss_report(); } } }
+__attribute__((constructor)) static void ss_start(void){ if(getenv("SWR_STACK_SAMPLE")) plat_thread(ss_thread,NULL,256*1024); }
+#endif
+
+#if !defined(_WIN32)
+/* (starfox, debug) SWR_TICK_CALLERS=1: which recompiled functions read the system counter (CNTVCT), counted per call site,
+   top 25 every 10 s as offsets in the game library (resolve with nm): the game's frame-time step reads it once a frame */
+#define TC_N 2048
+static struct { void* ra; void* ra2; unsigned long long n; } g_tc[TC_N]; static pthread_mutex_t g_tc_m=PTHREAD_MUTEX_INITIALIZER; static unsigned long long g_tc_t0;
+/* (starfox) engine settings read by the hand-patched loader in code_1545.c (Viper cvars: sim.virtual_time_step,
+   sim.speed_factor, out.desired_frame_time, sim.desired_frame_time). SWR_CVAR="name=value,name=value" overrides them;
+   every read is logged once with the game's value */
+u32 swr_cvar_override(const char* name, u32 v, int isfloat){
+  const char* e=getenv("SWR_CVAR"); u32 r=v; size_t n=strlen(name);
+  if(e) for(const char* q=e; *q; ){ const char* end=strchr(q,','); size_t l= end? (size_t)(end-q) : strlen(q);
+    if(l>n && !strncmp(q,name,n) && q[n]=='='){ char b[64]; size_t k=l-n-1; if(k>63) k=63; memcpy(b,q+n+1,k); b[k]=0;
+      if(isfloat){ float f=strtof(b,NULL); memcpy(&r,&f,4); } else r=(u32)strtoul(b,NULL,0); }
+    q+=l; if(*q==',') q++; }
+  { float fv,fr; memcpy(&fv,&v,4); memcpy(&fr,&r,4);
+    if(isfloat){ if(r!=v) fprintf(stderr,"cvar %s = %g -> %g\n",name,fv,fr); else fprintf(stderr,"cvar %s = %g\n",name,fv); }
+    else { if(r!=v) fprintf(stderr,"cvar %s = %u -> %u\n",name,v,r); else fprintf(stderr,"cvar %s = %u\n",name,v); } }
+  return r; }
+/* (starfox) the engine's app struct (Viper): +5244 sim.desired_frame_time (s per sim tick), +5252 sim.virtual_time_step (float),
+   +5260 sim.speed_factor, +5292 out.desired_frame_time (the frame time the engine wants on screen; cinematics set it from
+   their framerate clip). Cutscenes advance a fixed number of ticks per presented frame, so at 18 FPS they ran at 0.6x.
+   SWR_RT_STEP=1 scales the tick by (measured frame time / the engine's wanted frame time), like Hookshot's realtime_step,
+   so the game keeps real speed (and audio sync) at any FPS. SWR_RT_LOG=1 logs the fields every 60 presents */
+static u64 g_rt_app; static double g_rt_ema; static int g_rt_mode; static volatile float g_rt_want;
+/* SWR_RT_STEP=1: F_13465960 (code_1537.c, hand patch) passes the frame time it wants to show (out.desired_frame_time, the
+   virtual time added each frame) through here before storing it; it becomes the measured frame time, 1x..2.5x the wanted one */
+u32 swr_rt_out(u32 v){ float f; memcpy(&f,&v,4); g_rt_want=f;
+  if(g_rt_mode!=1 || !(f>0.004f && f<0.2f) || g_rt_ema<=0) return v;
+  double sc=g_rt_ema/f; if(sc<1) sc=1; if(sc>2.5) sc=2.5; float r=(float)(f*sc); memcpy(&v,&r,4); return v; }
+/* sim worlds (F_13424100 copies desired_frame_time x virtual_time_step to world+24 when it makes one) */
+static struct { u64 w; u32 orig, last; } g_rt_w[16]; static int g_rt_nw;
+void swr_cvar_app(u64 a){ g_rt_app=a; fprintf(stderr,"cvar: app struct at %llx\n",(unsigned long long)a); }
+void swr_rt_world(u64 w){ u32 v=gr32(w+24); int i=g_rt_nw<16? g_rt_nw++ : (int)(w>>6)%16;
+  g_rt_w[i].w=w; g_rt_w[i].orig=v; g_rt_w[i].last=v; { float f; memcpy(&f,&v,4); fprintf(stderr,"rt step: world %llx tick %g\n",(unsigned long long)w,f); } }
+void swr_realtime_step(void){
+  static int mode=-1, lg; static u64 last, n; static double ema;
+  if(mode<0){ const char* e=getenv("SWR_RT_STEP"); mode= e? atoi(e) : 0; lg= getenv("SWR_RT_LOG")!=NULL; }
+  if(!g_rt_app || (!mode && !lg)) return;
+  const float* f=(const float*)GP(g_rt_app+5244); float out= g_rt_want>0? g_rt_want : f[12];   /* the engine's own value, before swr_rt_out */
+  u64 now=plat_ns(); n++;
+  if(last){ double dt=(double)(now-last)/1e9; if(dt>0.25) dt=0.25; ema= ema>0? ema*0.75+dt*0.25 : dt; }
+  last=now;
+  /* the frame time the engine wants: out.desired_frame_time (1/60 on menus, the clip rate in cinematics) */
+  float want= out>0.004f && out<0.2f ? out : 0.f; double sc=1;
+  if(mode && want>0 && ema>0){ sc=ema/want; if(sc<1) sc=1; if(sc>2.5) sc=2.5; }
+  g_rt_ema=ema; g_rt_mode=mode;
+  if(mode==2) for(int i=0;i<g_rt_nw;i++){ if(!g_rt_w[i].w) continue; u32 cur=gr32(g_rt_w[i].w+24);
+    if(cur!=g_rt_w[i].last && cur!=g_rt_w[i].orig){ g_rt_w[i].w=0; continue; }   /* freed or reused: forget it */
+    float o; memcpy(&o,&g_rt_w[i].orig,4); float nv=(float)(o*sc); u32 b; memcpy(&b,&nv,4);
+    if(mode){ memcpy(GP(g_rt_w[i].w+24),&b,4); g_rt_w[i].last=b; } }
+  if(lg && n%60==0) fprintf(stderr,"rt step: present %llu out %.5f frame %.1f ms scale %.2f worlds %d\n",(unsigned long long)n,out,ema*1e3,sc,g_rt_nw); }
+/* (starfox, debug) SWR_SIMD_STATS=1 with a stats build of the game library (cpu_helpers.c wrapper): which NEON instruction
+   words go through the swr_simd interpreter, top 80 every 10 s ("simd <word> <count>") */
+#define SN_N (1u<<17)
+static struct { volatile u32 w; volatile unsigned long long n; } g_sn[SN_N]; static volatile unsigned long long g_sn_tot; static pthread_mutex_t g_sn_m=PTHREAD_MUTEX_INITIALIZER;
+void swr_simd_note(u32 w){ unsigned i=(w*0x9E3779B1u)>>15;
+  for(unsigned p=0;p<SN_N;p++,i=(i+1)&(SN_N-1)){ u32 cur=g_sn[i].w;
+    if(cur==w+1){ __atomic_add_fetch(&g_sn[i].n,1,__ATOMIC_RELAXED); break; }
+    if(!cur){ u32 z=0; if(__atomic_compare_exchange_n(&g_sn[i].w,&z,w+1,0,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)){ __atomic_add_fetch(&g_sn[i].n,1,__ATOMIC_RELAXED); break; } if(z==w+1){ __atomic_add_fetch(&g_sn[i].n,1,__ATOMIC_RELAXED); break; } } }
+  if((__atomic_add_fetch(&g_sn_tot,1,__ATOMIC_RELAXED)&0xFFFFF)==0 && !pthread_mutex_trylock(&g_sn_m)){
+    static u64 t0; u64 now=plat_ns(); if(!t0) t0=now;
+    if(now-t0>=10000000000ull){ t0=now; static int idx[80]; int ni=0;
+      for(int r=0;r<80;r++){ int b=-1; for(unsigned j=0;j<SN_N;j++){ if(!g_sn[j].w) continue; int u=0; for(int q=0;q<ni;q++) if(idx[q]==(int)j) u=1; if(u) continue; if(b<0 || g_sn[j].n>g_sn[b].n) b=(int)j; } if(b<0) break; idx[ni++]=b; }
+      fprintf(stderr,"simd stats: %llu calls in 10 s\n",(unsigned long long)g_sn_tot);
+      for(int q=0;q<ni;q++) fprintf(stderr,"simd %08x %llu\n",g_sn[idx[q]].w-1,(unsigned long long)g_sn[idx[q]].n);
+      for(unsigned j=0;j<SN_N;j++){ g_sn[j].n=0; } g_sn_tot=0; }
+    pthread_mutex_unlock(&g_sn_m); } }
+void swr_tick_caller(void* ra, void* ra2){
+  static int on=-1; if(on<0) on= getenv("SWR_TICK_CALLERS")!=NULL; if(!on) return;
+  pthread_mutex_lock(&g_tc_m);
+  unsigned i=(unsigned)(((uintptr_t)ra^((uintptr_t)ra2<<7))*0x9E3779B1u>>21)&(TC_N-1);
+  for(unsigned p=0;p<TC_N;p++,i=(i+1)&(TC_N-1)){ if(!g_tc[i].n){ g_tc[i].ra=ra; g_tc[i].ra2=ra2; } if(g_tc[i].ra==ra && g_tc[i].ra2==ra2){ g_tc[i].n++; break; } }
+  struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); unsigned long long now=(unsigned long long)ts.tv_sec;
+  if(!g_tc_t0) g_tc_t0=now;
+  if(now-g_tc_t0>=10){ g_tc_t0=now; int idx[150], ni=0;
+    for(int k=0;k<150;k++){ int b=-1; for(int j=0;j<TC_N;j++){ if(!g_tc[j].n) continue; int u=0; for(int q=0;q<ni;q++) if(idx[q]==j) u=1; if(u) continue; if(b<0 || g_tc[j].n>g_tc[b].n) b=j; } if(b<0) break; idx[ni++]=b; }
+    fprintf(stderr,"tick callers (10 s):");
+    for(int q=0;q<ni;q++){ Dl_info d; unsigned long long off=0; if(dladdr(g_tc[idx[q]].ra,&d)) off=(unsigned long long)((char*)g_tc[idx[q]].ra-(char*)d.dli_fbase); unsigned long long off2=0; if(g_tc[idx[q]].ra2 && dladdr(g_tc[idx[q]].ra2,&d)) off2=(unsigned long long)((char*)g_tc[idx[q]].ra2-(char*)d.dli_fbase); fprintf(stderr," %llx<%llx:%llu",off,off2,g_tc[idx[q]].n); }
+    fprintf(stderr,"\n"); memset(g_tc,0,sizeof g_tc); }
+  pthread_mutex_unlock(&g_tc_m); }
 #endif

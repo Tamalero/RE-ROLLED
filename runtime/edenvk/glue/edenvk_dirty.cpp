@@ -179,13 +179,13 @@ void edenvk_dirty_scan(const std::function<void(PAddr, size_t)>& cb) {
     // to any page faults, and they all queue on the mmap lock (VM 102: threads in lock_mm_and_find_vma, ~1 FPS).
     // SWR_EVK_DIRTY_MIN_MS=N skips scans closer than N ms to the last one (writes are still caught by the next scan:
     // the soft-dirty bits stay set until cleared). SWR_EVK_DIRTY_STATS=1 logs scans and their cost every 5 s
-    static int min_ms = -1, stats = 0; static u64 last = 0, n_scan = 0, n_skip = 0, t_scan = 0, t_log = 0;
+    static int min_ms = -1, stats = 0; static u64 last = 0, n_scan = 0, n_skip = 0, t_scan = 0, t_log = 0, n_walk = 0, n_hit = 0, n_runs = 0;
     if (min_ms < 0) { const char* e = getenv("SWR_EVK_DIRTY_MIN_MS"); min_ms = e ? atoi(e) : 0; stats = getenv("SWR_EVK_DIRTY_STATS") != nullptr; }
     const u64 t0 = now_ns();
     if (stats && t0 - t_log > 5000000000ull) {
-        if (t_log) logf_(0, "edenvk: dirty scans %llu (skipped %llu), %.1f ms in them, last 5 s\n", (unsigned long long)n_scan,
-                         (unsigned long long)n_skip, t_scan / 1e6);
-        t_log = t0; n_scan = n_skip = t_scan = 0;
+        if (t_log) logf_(0, "edenvk: dirty scans %llu (skipped %llu), %.1f ms in them, last 5 s; per scan %llu pages walked in %llu runs, %llu written\n", (unsigned long long)n_scan,
+                         (unsigned long long)n_skip, t_scan / 1e6, (unsigned long long)(n_scan ? n_walk / n_scan : 0), (unsigned long long)(n_scan ? n_runs / n_scan : 0), (unsigned long long)(n_scan ? n_hit / n_scan : 0));
+        t_log = t0; n_scan = n_skip = t_scan = n_walk = n_hit = n_runs = 0;
     }
     if (min_ms > 0 && t0 - last < static_cast<u64>(min_ms) * 1000000ull) { ++n_skip; return; }
     last = t0; ++n_scan;
@@ -215,6 +215,7 @@ void edenvk_dirty_scan(const std::function<void(PAddr, size_t)>& cb) {
             }
         }
 #else
+        if (stats) { n_runs += runs_first.size(); for (size_t r = 0; r < runs_first.size(); ++r) n_walk += runs_last[r] - runs_first[r] + 1; }
         if (wp_mode == 1) {
             static std::vector<page_region> vec(4096);
             for (size_t r = 0; r < runs_first.size(); ++r) {
@@ -265,5 +266,6 @@ void edenvk_dirty_scan(const std::function<void(PAddr, size_t)>& cb) {
         self_pages.clear();
 #endif
     }
+    if (stats) for (auto& [a, b] : out) n_hit += b - a;
     for (auto& [a, b] : out) cb(a << PAGE_BITS, (b - a) << PAGE_BITS);
 }

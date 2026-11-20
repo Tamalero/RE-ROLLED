@@ -263,8 +263,10 @@ typedef struct { Vi2Client cl[16]; u32 client_slots; int display_refs; u32 displ
 static Vi2Client* vi2_find(Vi2* v, u64 t){ if(!t) return NULL; for(int i=0;i<16;i++) if(v->cl[i].token==t) return &v->cl[i]; return NULL; }
 static void vi2_note(Vi2* v, u32 n){ v->notes[(n/32)&31]|=1u<<(n%32); if(v->ev) kevent_signal(v->ev); }
 
+static u64 g_fh[200]; static u8 g_fs[200][0x100]; static int g_fn;   /* (starfox) SWR_FIND_DIFF */
 static int vi2_present(Vi2* v, Vi2Client* s, IpcCtx* c){
   { static u64 n=0; extern void swr_watch_tick(u64); swr_watch_tick(++n); }   /* (starfox, debug) SWR_WATCH_WRITE */
+  { extern void swr_realtime_step(void); swr_realtime_step(); }   /* (starfox) SWR_RT_STEP / SWR_RT_LOG */
   u32 slot=W(c,4)&0xFF; if(!s->has_display || slot>=15) return K_INVSTATE;
   NsImage* im=image_find(W(c,5)); if(!im || !im->window_pool) return K_NOTFOUND;
   u32 fence=~W(c,22), fval=W(c,24);
@@ -282,8 +284,17 @@ static int vi2_present(Vi2* v, Vi2Client* s, IpcCtx* c){
     { static u32 fw; static int done, nf, fa=-1; if(fa<0){ const char* e2=getenv("SWR_FIND_AT"); fa= e2? atoi(e2) : 30; } nf++;   /* (starfox) SWR_FIND_AT=<present>, no SWR_PEEK needed */
       if(!done && nf==fa){ done=1; const char* e=getenv("SWR_FIND"); if(e){ fw=(u32)strtoul(e,NULL,16); int hits=0;   /* debug: where a u32 sits in guest memory */
         for(u64 a=0x10000; a<(1ull<<39) && hits<200;){ MemBlock b; mem_query(a,&b); if(!b.size) break; u64 n=b.addr+b.size; if(n<=a) break;
-          if(b.state!=MS_FREE && b.perm){ const u32* w=(const u32*)GP(b.addr); for(u64 i=0;i<b.size/4 && hits<200;i++) if(w[i]==fw){ hits++; LOG("find %08x at %llx\n",fw,(unsigned long long)(b.addr+i*4)); } }
-          a=n; } LOG("find %08x: %d hits\n",fw,hits); } } }
+          if(b.state!=MS_FREE && b.perm){ const u32* w=(const u32*)GP(b.addr); for(u64 i=0;i<b.size/4 && hits<200;i++) if(w[i]==fw){ u64 ha=b.addr+i*4; if(hits<200 && ha>=0x80){ g_fh[hits]=ha; memcpy(g_fs[hits],GP(ha-0x80),0x100); } hits++; LOG("find %08x at %llx\n",fw,(unsigned long long)ha); } }
+          a=n; } g_fn=hits<200? hits : 200; LOG("find %08x: %d hits\n",fw,hits); } }
+      /* (starfox) SWR_FIND_DIFF=<presents>: that many presents later, words near each hit that moved like a frame counter
+         (+n/2..+2n as an integer) or a clock (float/double +0.3..+3), and hits whose value changed */
+      { static int fd=-1; if(fd<0){ const char* e3=getenv("SWR_FIND_DIFF"); fd= e3? atoi(e3) : 0; }
+        if(fd>0 && done && nf==fa+fd) for(int h=0;h<g_fn;h++){ const u8* now=(const u8*)GP(g_fh[h]-0x80); const u8* was=g_fs[h];
+          for(int o=0;o<0x100;o+=4){ u32 a0,a1; memcpy(&a0,was+o,4); memcpy(&a1,now+o,4); if(a0==a1) continue;
+            float f0,f1; memcpy(&f0,&a0,4); memcpy(&f1,&a1,4); i64 di=(i64)(i32)a1-(i64)(i32)a0; float df=f1-f0;
+            int ci= di>=fd/2 && di<=fd*2, cf= f0==f0 && f1==f1 && df>0.3f && df<3.f;
+            int cd=0; double d0=0,d1=0; if(!(o&7)){ memcpy(&d0,was+o,8); memcpy(&d1,now+o,8); cd= d0==d0 && d1==d1 && d1-d0>0.3 && d1-d0<3.0; }
+            if(ci||cf||cd||o==0x80) LOG("finddiff hit %llx %+d: %08x -> %08x (int %+lld float %g -> %g%s)\n",(unsigned long long)g_fh[h],o-0x80,a0,a1,(long long)di,f0,f1,cd? " DOUBLE" : ""); } } } }
     { static int done; if(!done && np==25){ const char* e=getenv("SWR_DUMPMEM"); if(e){ done=1; u64 da=strtoull(e,NULL,16), dn=4u<<20; extern u64 gmmu_translate(u64); u64 c0=gmmu_translate(da);   /* debug: 4 MB of guest memory at a GPU address */
         if(c0){ FILE* f=fopen("captures/memdump.bin","wb"); if(f){ fwrite(GP(c0),1,dn,f); fclose(f); LOG("dumped 4 MB at %llx\n",(unsigned long long)da); } } } } }
     if(pk && np%20==0){ extern u64 gmmu_translate(u64); u64 c0=gmmu_translate(pk); if(c0){ int nz=0, first=-1; for(int i=0;i<0x1000;i++) if(gr32(c0+i*4)){ nz++; if(first<0) first=i*4; } LOG("peek %llx (present %d): %d non-zero words in 16 KB (first at +%x)\n",(unsigned long long)pk,np,nz,first);

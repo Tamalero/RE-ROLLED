@@ -122,6 +122,7 @@ void swr_fpcr_apply(CPU* c);
 static void thread_body(void* p){
   KThread* t=p; kthread_set(t); CPU* c=&t->cpu;
   __atomic_store_n(&t->host,plat_thread_self(),__ATOMIC_RELEASE);
+  { extern void plat_thread_name(const char*); char nm[16]; snprintf(nm,sizeof nm,"g%llu",(unsigned long long)t->id); plat_thread_name(nm); }   /* (starfox) host thread name = guest thread id (profiling) */
   swr_fpcr_apply(c);
   LOGV("[thread %llu] starts at %llx\n",(unsigned long long)t->id,(unsigned long long)c->pc);
   for(;;){
@@ -732,6 +733,36 @@ static void hle_fn_trace(CPU* RESTRICT c, u64 entry){
   if(g_tf[k].n<8 && ++g_tf[k].n) LOG("trace: %llx(%llx, %llx, %llx, %llx) from %llx -> %llx%s\n",(unsigned long long)entry,(unsigned long long)a0,(unsigned long long)a1,(unsigned long long)a2,(unsigned long long)a3,
     (unsigned long long)lr,(unsigned long long)c->x[0], c->pc==lr? "" : " (tail call)"); }
 
+/* (starfox) SWR_TIME_FN=addr,...: wall time inside those guest functions per (function, thread, caller, first arg's word at
+   +8 = a wait's mode), top 20 every 5 s - e.g. the GPU SDK's semaphore wait F_1B877DE0 (who waits for the GPU, how long) */
+#define TFT_N 512
+static struct { u64 fn, lr; u32 tid, mode; u64 ns, n; } g_tft[TFT_N]; static PMutex g_tft_m; static int g_tft_init; static u64 g_tft_t0;
+void swr_tft_add(u64 entry, u64 lr, u32 tid, u32 mode, u64 dt);
+/* a wrapper hand-inserted in the generated C (renamed original): times a function reached by direct calls too */
+void swr_time_wrap(CPU* c, u64 e, void (*real)(CPU*, u64)){
+  u64 lr=c->x[30], a0=c->x[0]; u32 mode= (a0>=AS_BASE && a0+12<AS_SIZE)? gr32(a0+8) : ~0u; KThread* t=kthread_cur();
+  u64 t0=plat_ns(); real(c,e); swr_tft_add(e,lr,t? (u32)t->id : 0,mode,plat_ns()-t0); }
+static void hle_fn_time(CPU* RESTRICT c, u64 entry){
+  int k=-1; for(int i=0;i<g_ntf;i++) if(g_tf[i].a==entry){ k=i; break; }
+  if(k<0){ c->x[0]=0; c->pc=c->x[30]; return; }
+  u64 lr=c->x[30], a0=c->x[0]; u32 mode= (a0>=AS_BASE && a0+12<AS_SIZE)? gr32(a0+8) : ~0u;
+  KThread* t=kthread_cur(); u32 tid= t? (u32)t->id : 0;
+  u64 t0=plat_ns(); g_tf[k].f(c,entry); u64 dt=plat_ns()-t0;
+  extern void swr_tft_add(u64,u64,u32,u32,u64); swr_tft_add(entry,lr,tid,mode,dt); }
+void swr_tft_add(u64 entry, u64 lr, u32 tid, u32 mode, u64 dt){
+  if(!g_tft_init){ pm_init(&g_tft_m); g_tft_init=1; }
+  pm_lock(&g_tft_m);
+  u32 h=(u32)((entry^(lr<<3)^((u64)tid<<40)^((u64)mode<<50))*0x9E3779B97F4A7C15ull>>55)&(TFT_N-1);
+  for(u32 p=0;p<TFT_N;p++,h=(h+1)&(TFT_N-1)){ if(!g_tft[h].n){ g_tft[h].fn=entry; g_tft[h].lr=lr; g_tft[h].tid=tid; g_tft[h].mode=mode; }
+    if(g_tft[h].fn==entry && g_tft[h].lr==lr && g_tft[h].tid==tid && g_tft[h].mode==mode){ g_tft[h].ns+=dt; g_tft[h].n++; break; } }
+  u64 now=plat_ns(); if(!g_tft_t0) g_tft_t0=now;
+  if(now-g_tft_t0>5000000000ull){ g_tft_t0=now; int idx[20], ni=0;
+    for(int q=0;q<20;q++){ int b=-1; for(int j=0;j<TFT_N;j++){ if(!g_tft[j].n) continue; int u=0; for(int r=0;r<ni;r++) if(idx[r]==j) u=1; if(u) continue; if(b<0 || g_tft[j].ns>g_tft[b].ns) b=j; } if(b<0) break; idx[ni++]=b; }
+    LOG("fn time (5 s):\n");
+    for(int q=0;q<ni;q++){ int j=idx[q]; LOG("  %llx t%u mode %u from %llx: %.0f ms, %llu calls\n",(unsigned long long)g_tft[j].fn,g_tft[j].tid,g_tft[j].mode,(unsigned long long)g_tft[j].lr,g_tft[j].ns/1e6,(unsigned long long)g_tft[j].n); }
+    memset(g_tft,0,sizeof g_tft); }
+  pm_unlock(&g_tft_m); }
+
 static int heap_fn_wanted(const char* nm){
   if(strncmp(nm,"_ZN4sead7ExpHeap",16) && strncmp(nm,"_ZNK4sead7ExpHeap",17)) return 0;
   /* destroy/freeAll run disposers (game code that can wait on other threads), not those */
@@ -748,8 +779,9 @@ void hle_install(void){
   extern GuestFn* g_disp; extern u64 g_code_lo, g_code_hi;
   gsym_load(); int n=0;
   { extern void nvn_hook_install(u64 (*)(const char*)); nvn_hook_install(gsym_find); }
-  { const char* e=getenv("SWR_TRACE_FN"); while(e && *e && g_ntf<TF_MAX){ u64 a=strtoull(e,(char**)&e,16);
-      if(a>=g_code_lo && a<g_code_hi && !(a&3)){ GuestFn* d=&g_disp[(a-g_code_lo)/4]; if(*d){ g_tf[g_ntf].a=a; g_tf[g_ntf].f=*d; g_ntf++; *d=hle_fn_trace; } }
+  { const char* e=getenv("SWR_TRACE_FN"); int timing=0; if(!e){ e=getenv("SWR_TIME_FN"); timing= e!=NULL; }
+    while(e && *e && g_ntf<TF_MAX){ u64 a=strtoull(e,(char**)&e,16);
+      if(a>=g_code_lo && a<g_code_hi && !(a&3)){ GuestFn* d=&g_disp[(a-g_code_lo)/4]; if(*d){ g_tf[g_ntf].a=a; g_tf[g_ntf].f=*d; g_ntf++; *d= timing? hle_fn_time : hle_fn_trace; } }
       while(*e==',' || *e==' ') e++; } }
   int nhw=0;
   for(int i=0;i<g_ngsyms;i++){ const char* nm=(const char*)GP(g_gstr[g_gsyms[i].mod]+g_gsyms[i].name_off); u64 a=g_gsyms[i].addr;
@@ -842,10 +874,33 @@ extern KShmem* kshmem_new(u64 size, const char* name);
 
 static void swr_svc_(CPU* c, u32 imm);
 
+/* (starfox) SWR_WAIT_STATS=1: wall time spent in blocking SVCs (sleep, wait sync, lock, condvar, address wait) per guest
+   thread / SVC / caller pair, top 30 logged every 5 s - who waits on what in a frame (FPS limited by a serial chain) */
+#define WS_N 4096
+static struct { u64 key, lr, lr2, ns, n; u32 tid, imm; } g_ws[WS_N]; static PMutex g_ws_m; static int g_ws_init; static u64 g_ws_t0;
+static void ws_add(KThread* t, u32 imm, u64 lr, u64 lr2, u64 ns){
+  if(!g_ws_init){ pm_init(&g_ws_m); g_ws_init=1; }
+  u32 tid= t? (u32)t->id : 0; u64 key=((u64)tid<<40)^((u64)imm<<32)^lr^(lr2<<7);
+  pm_lock(&g_ws_m);
+  u32 i=(u32)(key*0x9E3779B97F4A7C15ull>>52)&(WS_N-1);
+  for(u32 p=0;p<WS_N;p++,i=(i+1)&(WS_N-1)){ if(!g_ws[i].n){ g_ws[i].key=key; g_ws[i].tid=tid; g_ws[i].imm=imm; g_ws[i].lr=lr; g_ws[i].lr2=lr2; }
+    if(g_ws[i].key==key){ g_ws[i].ns+=ns; g_ws[i].n++; break; } }
+  u64 now=plat_ns(); if(!g_ws_t0) g_ws_t0=now;
+  if(now-g_ws_t0>5000000000ull){ double secs=(now-g_ws_t0)/1e9; g_ws_t0=now;
+    int idx[30]; int ni=0; for(int k=0;k<30;k++){ int b=-1; for(int j=0;j<WS_N;j++){ if(!g_ws[j].n) continue; int used=0; for(int q=0;q<ni;q++) if(idx[q]==j) used=1; if(used) continue; if(b<0 || g_ws[j].ns>g_ws[b].ns) b=j; } if(b<0) break; idx[ni++]=b; }
+    LOG("wait stats over %.1f s (thread svc caller<caller: ms waited, calls):\n",secs);
+    for(int q=0;q<ni;q++){ int j=idx[q]; LOG("  t%u svc %02x %llx<%llx: %.0f ms, %llu calls\n",g_ws[j].tid,g_ws[j].imm,(unsigned long long)g_ws[j].lr,(unsigned long long)g_ws[j].lr2,g_ws[j].ns/1e6,(unsigned long long)g_ws[j].n); }
+    memset(g_ws,0,sizeof g_ws); }
+  pm_unlock(&g_ws_m); }
+
 void swr_svc(CPU* c, u32 imm){
   u64 a0=c->x[0],a1=c->x[1],a2=c->x[2];
   u64 a3=c->x[3];
-  swr_svc_(c,imm);
+  { static int ws=-1; if(ws<0){ const char* e=getenv("SWR_WAIT_STATS"); ws= e? atoi(e) : 0; }
+    if(ws && (ws==2 || imm==0x0B || imm==0x18 || imm==0x1A || imm==0x1C || imm==0x34)){   /* SWR_WAIT_STATS=2: every SVC */
+      u64 lr=c->x[30], fp=c->x[29], lr2= (fp>=AS_BASE && fp+16<AS_SIZE && !(fp&7))? gr64(fp+8) : 0;
+      u64 t0=plat_ns(); swr_svc_(c,imm); ws_add(kthread_cur(),imm,lr,lr2,plat_ns()-t0); }
+    else swr_svc_(c,imm); }
   { KThread* t=kthread_cur(); if(t){ u32 k=t->svc_hist_n;
       if(k && t->svc_hist[(k-1)%24].imm==imm && t->svc_hist[(k-1)%24].lr==c->x[30]) t->svc_hist[(k-1)%24].n++;
       else { typeof(&t->svc_hist[0]) h=&t->svc_hist[k%24]; h->imm=imm; h->lr=c->x[30]; h->a[0]=a0; h->a[1]=a1; h->a[2]=a2; h->a[3]=a3; h->n=1; t->svc_hist_n=k+1;

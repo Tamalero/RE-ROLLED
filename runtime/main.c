@@ -114,7 +114,11 @@ static volatile double g_speed=1.0;
 void swr_speed_tick(void){
   static u64 last; static double ema; static double step=-1;
   if(step<0){ const char* e=getenv("SWR_AUDIO_SYNC_FPS"); double f= e? atof(e) : 30.0; if(f<10) f=10; step=1.0/f; }
-  u64 now=plat_ns(); if(last){ double dt=(double)(now-last)/1e9; if(dt>0.25) dt=0.25;   /* a long stall (loading) isn't game time */
+  u64 now=plat_ns();
+  { static int hs=-1; static unsigned h[24]; static unsigned hn; if(hs<0) hs= getenv("SWR_FRAME_HIST")!=NULL;   /* (starfox) frame-time histogram, 5 ms buckets */
+    if(hs && last){ unsigned b=(unsigned)((now-last)/5000000ull); if(b>23) b=23; h[b]++;
+      if(++hn==300){ LOG("frame times (5 ms buckets, last 300 frames):"); for(int i=0;i<24;i++) if(h[i]) LOG(" %d-%dms:%u",i*5,i*5+5,h[i]); LOG("\n"); memset(h,0,sizeof h); hn=0; } } }
+  if(last){ double dt=(double)(now-last)/1e9; if(dt>0.25) dt=0.25;   /* a long stall (loading) isn't game time */
     ema= ema>0? ema*0.9+dt*0.1 : dt; double sp=step/ema; if(sp>1) sp=1; if(sp<0.2) sp=0.2; g_speed=sp; }
   last=now; }
 double swr_game_speed(void){ return g_speed; }
@@ -130,7 +134,10 @@ static void vsync_tick_vt(void){
   u64 v=guest_ns(); if(!next) next=v;
   if(v>=next){ vi_vsync_tick(); next+=16666667ull; if(v>next+50000000ull) next=v; } }
 
-static u64 rt_ticks(void){ return (u64)((double)guest_ns()*0.0192); }
+static u64 rt_ticks(void){
+  { static int on=-1; if(on<0) on= getenv("SWR_TICK_CALLERS")!=NULL;   /* (starfox) which game functions read the counter */
+    if(on){ extern int backtrace(void**,int); void* f[6]; int k=backtrace(f,6); extern void swr_tick_caller(void*,void*); if(k>=3) swr_tick_caller(f[2],k>=4? f[3] : 0); } }
+  return (u64)((double)guest_ns()*0.0192); }
 
 void swr_fpcr_apply(CPU* c){
 #if defined(__aarch64__)

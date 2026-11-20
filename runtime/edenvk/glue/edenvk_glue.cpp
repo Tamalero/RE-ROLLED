@@ -246,11 +246,24 @@ int edenvk_start(int type, void* display, void* surface, u32 w, u32 h) {
     return 0;
 }
 
+
+// (starfox) SWR_LOCK_STATS=1: contended waits on the glue mutex, attributed to the glue function (plat.c swr_lock_note)
+extern "C" void swr_lock_note(const void* lk, void* ra, unsigned long long ns, const char* tag);
+struct SwrTimedLock {
+    std::recursive_mutex& m;
+    SwrTimedLock(std::recursive_mutex& mm, const char* fn) : m(mm) {
+        static const bool on = getenv("SWR_LOCK_STATS") != nullptr;
+        if (!on || m.try_lock()) { if (!on) m.lock(); return; }
+        const auto t0 = std::chrono::steady_clock::now(); m.lock();
+        swr_lock_note(&m, (void*)fn, (unsigned long long)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(), fn);
+    }
+    ~SwrTimedLock() { m.unlock(); }
+};
 void edenvk_resize(u32 w, u32 h) { if (g) g->window->Resize(w, h); }
 
 void edenvk_map(u64 gva, u64 cpu, u64 size) {
     if (!g) return;
-    std::scoped_lock l{g->lk};
+    SwrTimedLock l{g->lk, "edenvk_map"};
     static const int maplog = getenv("SWR_EVK_MAPLOG") != nullptr;   // (starfox) every GPU mapping Eden is given
     if (maplog) std::fprintf(stderr, "edenvk: map gva %llx cpu %llx size %llx\n", (unsigned long long)gva, (unsigned long long)cpu, (unsigned long long)size);
     // (starfox) a REMAP (pages already mapped elsewhere) isn't reported by Eden's MemoryManager (it only notifies when a
@@ -280,7 +293,7 @@ void edenvk_map(u64 gva, u64 cpu, u64 size) {
    sees the current values and not the guest copy from before the dispatch */
 void edenvk_flush_gpu(u64 gva, u64 size) {
     if (!g) return;
-    std::scoped_lock lock_{g->lk};
+    SwrTimedLock lock_{g->lk, "edenvk_flush_gpu"};
     try {
         auto* r = g->gpu->Renderer().ReadRasterizer();
         for (u64 off = 0; off < size; ) {
@@ -293,14 +306,14 @@ void edenvk_flush_gpu(u64 gva, u64 size) {
 
 void edenvk_unmap(u64 gva, u64 size) {
     if (!g) return;
-    std::scoped_lock l{g->lk};
+    SwrTimedLock l{g->lk, "edenvk_unmap"};
     g->gmmu->Unmap(gva, size);
 }
 
 /* engine: 0 3D, 1 compute, 2 inline-to-memory, 3 2D, 4 DMA */
 void edenvk_method(u32 ch, u32 engine, u32 m, u32 v, int last) {
     if (!g) return;
-    std::scoped_lock lock_{g->lk};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
+    SwrTimedLock lock_{g->lk, "edenvk_method"};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
     try {
     Chan& c = chan(ch);
     auto& p = *c.cs->payload;
@@ -328,7 +341,7 @@ void edenvk_method(u32 ch, u32 engine, u32 m, u32 v, int last) {
 
 void edenvk_set_ampere(u32 ch) {
     if (!g) return;
-    std::scoped_lock lock_{g->lk};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
+    SwrTimedLock lock_{g->lk, "edenvk_set_ampere"};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
     try {
     chan(ch).ampere = 1;
     } catch (const std::exception& ex_) { swr_evk_exc(__func__, ex_.what()); } catch (...) { swr_evk_exc(__func__, "?"); }
@@ -337,7 +350,7 @@ void edenvk_set_ampere(u32 ch) {
 /* Switch 2 stage program address (SET_PIPELINE_PROGRAM_ADDRESS_A/B): Eden gets offset = low 32 bits and this base */
 void edenvk_stage_addr(u32 ch, u32 stage, u64 addr) {
     if (!g) return;
-    std::scoped_lock lock_{g->lk};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
+    SwrTimedLock lock_{g->lk, "edenvk_stage_addr"};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
     try {
     Chan& c = chan(ch);
     if (stage < 6) c.stage_hi[stage] = addr & ~0xFFFFFFFFull;
@@ -351,7 +364,7 @@ void edenvk_stage_addr(u32 ch, u32 stage, u64 addr) {
 /* Switch 2 DRAW_*_BEGIN_END */
 void edenvk_draw(u32 ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex, u32 base_instance, u32 instances) {
     if (!g) return;
-    std::scoped_lock lock_{g->lk};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
+    SwrTimedLock lock_{g->lk, "edenvk_draw"};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
     try {
     Chan& c = chan(ch);
     auto& m3d = c.cs->payload->maxwell_3d;
@@ -366,7 +379,7 @@ void edenvk_draw(u32 ch, int indexed, u32 topology, u32 first, u32 count, u32 ba
 /* Switch 2 compute: our front end converted the QMD 3.0 to the 2.x layout and gives the program's code base */
 void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
     if (!g) return;
-    std::scoped_lock lock_{g->lk};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
+    SwrTimedLock lock_{g->lk, "edenvk_compute"};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
     try {
     if (!code_base && !qmd2[8]) return;   // NVN's fence QMDs have no program, only releases (our front end writes them)
     Chan& c = chan(ch);
@@ -557,7 +570,7 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
    rasterizer asks GatherGPUDirtyMemory), commands go to the host GPU, finished fences write their memory */
 void edenvk_submit_begin(void) {
     if (!g) return;
-    std::scoped_lock lock_{g->lk};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
+    SwrTimedLock lock_{g->lk, "edenvk_submit_begin"};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
     try {
     if (!g) return;
     swr_scan_now = true;
@@ -567,23 +580,37 @@ void edenvk_submit_begin(void) {
 
 void edenvk_submit_end(void) {
     if (!g) return;
-    std::scoped_lock lock_{g->lk};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
+    SwrTimedLock lock_{g->lk, "edenvk_submit_end"};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
     try {
     if (!g) return;
     auto* r = g->gpu->Renderer().ReadRasterizer();
     // query and semaphore writes wait in Eden for the next fence (its puller would make one on a syncpoint or
     // semaphore method, which our front end handles): make it here and wait, so the memory is written before our
     // runtime increments the submit's syncpoint
+    // (starfox) SWR_EVK_SUBMIT_STATS=1: time spent here (flush + the GPU wait) per 5 s, and submits counted
+    static const bool st = getenv("SWR_EVK_SUBMIT_STATS") != nullptr;
+    static u64 n_sub, t_flush, t_wait, t_last;
+    const u64 a = st ? (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() : 0;
     r->SignalReference();
     r->FlushCommands();
+    const u64 b = st ? (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() : 0;
     r->ReleaseFences(true);
+    if (st) {
+        const u64 c = (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        n_sub++; t_flush += b - a; t_wait += c - b;
+        if (!t_last) t_last = c;
+        if (c - t_last > 5000000000ull) {
+            std::fprintf(stderr, "edenvk submits: %llu in %.1f s, flush %.0f ms, GPU wait %.0f ms\n", (unsigned long long)n_sub, (c - t_last) / 1e9, t_flush / 1e6, t_wait / 1e6);
+            n_sub = t_flush = t_wait = 0; t_last = c;
+        }
+    }
     } catch (const std::exception& ex_) { swr_evk_exc(__func__, ex_.what()); } catch (...) { swr_evk_exc(__func__, "?"); }
 }
 
 /* everything the GPU wrote back to guest memory before the CPU reads it (syncpoint waits, readbacks) */
 void edenvk_sync(void) {
     if (!g) return;
-    std::scoped_lock lock_{g->lk};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
+    SwrTimedLock lock_{g->lk, "edenvk_sync"};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
     try {
     if (!g) return;
     auto* r = g->gpu->Renderer().ReadRasterizer();
@@ -594,7 +621,7 @@ void edenvk_sync(void) {
 
 void edenvk_present(u64 addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const int crop[4]) {
     if (!g) return;
-    std::scoped_lock lock_{g->lk};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
+    SwrTimedLock lock_{g->lk, "edenvk_present"};   // Eden isn't thread safe: the GPU thread, vi and nvdrv (map/unmap) all come here
     try {
     if (!g) return;
     (void)layout; (void)bhl;
