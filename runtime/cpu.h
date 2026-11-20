@@ -256,6 +256,12 @@ f32 fp_nan32(f32 r, f32 a, f32 b); f64 fp_nan64(f64 r, f64 a, f64 b);
 f32 fp_abd32(f32 a,f32 b);
 f32 fp_frintx32(f32 x); f64 fp_frintx64(f64 x);
 /* rm: 0 RNE, 1 +inf, 2 -inf, 3 zero, 4 RNA, 5 use FPCR */
+/* (starfox) inline AdvSIMD lanes (a64.py fast_simd2): exact helpers for the NaN cases, cpu_helpers.c */
+f32 vl_fop2_32(int sel, f32 a, f32 b); f32 vl_frint32(f32 a, int rm); f32 vl_recpe32(f32 a);
+static inline f32 vmaxnm32_(f32 a, f32 b){ if(a>b) return a; if(b>a) return b;
+  if(a==b){ u32 x,y; memcpy(&x,&a,4); memcpy(&y,&b,4); x&=y; memcpy(&a,&x,4); return a; } return vl_fop2_32(6,a,b); }
+static inline f32 vminnm32_(f32 a, f32 b){ if(a<b) return a; if(b<a) return b;
+  if(a==b){ u32 x,y; memcpy(&x,&a,4); memcpy(&y,&b,4); x|=y; memcpy(&a,&x,4); return a; } return vl_fop2_32(7,a,b); }
 
 /* ---- saturation ---- */
 SWR_INLINE i64 sat_s(i64 v, int bits){ i64 mx=(bits==64)? 0x7FFFFFFFFFFFFFFFll : ((1ll<<(bits-1))-1), mn=-mx-1; return v>mx?mx: v<mn?mn: v; }

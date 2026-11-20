@@ -436,6 +436,12 @@ static u64 fcmpmask(int sel, f64 a, f64 b, int sz){
     case 3: r=(a<0?-a:a)>=(b<0?-b:b); break; case 4: r=(a<0?-a:a)>(b<0?-b:b); break; case 5: r=a<=b; break; case 6: r=a<b; break; }
   return r? (sz? ~0ull : 0xFFFFFFFFull) : 0; }
 
+/* (starfox) per-lane helpers for a64.py's inline AdvSIMD templates: the same paths simd_3same / simd_2misc take for an f32
+   lane (f2d_keep_, fop2, fp_round, fp_recpe32), so the inline code gives the interpreter's bits, NaNs included */
+f32 vl_fop2_32(int sel, f32 a, f32 b){ return (f32)fop2(sel,f2d_keep_(a),f2d_keep_(b),0); }
+f32 vl_frint32(f32 a, int rm){ return (f32)fp_round(f2d_keep_(a),rm); }
+f32 vl_recpe32(f32 a){ return (f32)(f64)fp_recpe32((f32)f2d_keep_(a)); }
+
 /* three-same, vector + scalar */
 static int simd_3same(CPU* c, u32 w, int scalar){
   int Q=(w>>30)&1, U=(w>>29)&1, size=(w>>22)&3, rm=(w>>16)&31, op=(w>>11)&31, rn=(w>>5)&31, rd=w&31;

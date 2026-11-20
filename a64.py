@@ -947,7 +947,11 @@ def _(g): return simd_fallback(g)
 
 
 @ins('SIMD_LDST1', '0 x 0011 0 1x x xxxxxx xxxx xx xxxxx xxxxx')
-def _(g): return simd_fallback(g)
+def _(g):
+    if g.static:
+        f = fast_ldst1(g)
+        if f: return f
+    return simd_fallback(g)
 
 
 def fast_simd(g):
@@ -1044,16 +1048,283 @@ def fast_simd(g):
     return None
 
 
+
+# (starfox) more inline AdvSIMD templates: the classes Star Fox's job workers spent ~45% of their time interpreting
+# (FABS, FMAXNM, FCMxx, BSL/BIT/BIF, pairwise/across-lane integer ops, EXT, permutes, XTN, SHL, lane loads/stores...).
+# Each mirrors its swr_simd handler (decode order included); f32 lane arithmetic with NaN rules goes through the
+# interpreter's own helpers (vl_*), so the bits match. Checked against swr_simd by tests/a64/simd_diff.py.
+_UT = ['b', 'h', 's', 'd']
+_ST = ['sb', 'sh', 'ss', 'sd']
+_UC = ['u8', 'u16', 'u32', 'u64']
+_ONES = ['0xFF', '0xFFFF', '0xFFFFFFFFu', '~0ull']
+_RDM = ['RD8', 'RD16', 'RD32', 'RD64']
+_WRM = ['WR8', 'WR16', 'WR32', 'WR64']
+
+
+def _vexpand_imm(op, cmode, imm8):
+    i = imm8; r = 0; k = cmode >> 1
+    if k == 0: r = i | (i << 32)
+    elif k == 1: r = (i << 8) | (i << 40)
+    elif k == 2: r = (i << 16) | (i << 48)
+    elif k == 3: r = (i << 24) | (i << 56)
+    elif k == 4: r = i | (i << 16); r |= r << 32
+    elif k == 5: r = (i << 8) | (i << 24); r |= r << 32
+    elif k == 6:
+        r = ((i << 8) | 0xFF) if not (cmode & 1) else ((i << 16) | 0xFFFF); r |= r << 32
+    else:
+        if not (cmode & 1) and not op:
+            for b in range(8): r |= i << (b * 8)
+        elif not (cmode & 1) and op:
+            for b in range(8):
+                if (i >> b) & 1: r |= 0xFF << (b * 8)
+        elif (cmode & 1) and not op:
+            b = ((i & 0x80) << 24) | (0x3E000000 if (i & 0x40) else 0x40000000) | ((i & 0x3F) << 19); r = b | (b << 32)
+        else:
+            r = ((i & 0x80) << 56) | (0x3FC0000000000000 if (i & 0x40) else 0x4000000000000000) | ((i & 0x3F) << 48)
+    return r & 0xFFFFFFFFFFFFFFFF
+
+
+def _tail(Q, rd, v='r'):
+    return ('' if Q else '%s.d[1]=0; ' % v) + 'c->v[%d]=%s; }' % (rd, v)
+
+
+def _f_3same(w, Q, U, size, rd, rn, rm):
+    op = (w >> 11) & 31
+    hd = '{ V128 a=c->v[%d], b=c->v[%d], d=c->v[%d], r; r.d[0]=0; r.d[1]=0; (void)d; ' % (rn, rm, rd)
+    if op == 3:
+        if not (U and size in (1, 2, 3)): return None
+        e = {1: '(z&x)|(~z&y)', 2: '(z&~y)|(x&y)', 3: '(z&y)|(x&~y)'}[size]
+        s = hd
+        for i in range(2 if Q else 1):
+            s += '{ u64 x=a.d[%d], y=b.d[%d], z=d.d[%d]; r.d[%d]=%s; } ' % (i, i, i, i, e)
+        return s + _tail(Q, rd)
+    if op >= 0x18:
+        sz = size & 1; hi = size >> 1
+        if sz and not Q: return None
+        n = 2 if sz else (4 if Q else 2); T = 'df' if sz else 'f'; IT = 'd' if sz else 's'
+        cmp = sel = None; pair = False
+        if not U and not hi and op == 0x1C: cmp = '=='
+        elif U and not hi and op == 0x1C: cmp = '>='
+        elif U and hi and op == 0x1C: cmp = '>'
+        elif not U and not hi and op == 0x18: sel = 6
+        elif not U and hi and op == 0x18: sel = 7
+        elif U and not hi and op == 0x1A: sel = 0; pair = True
+        elif not U and not hi and op == 0x1F: sel = 10
+        else: return None
+        if sel is not None and sz: return None
+        s = hd
+        for i in range(n):
+            if pair:
+                h = n // 2; src = 'a' if i < h else 'b'; k = (i if i < h else i - h) * 2
+                x = '%s.%s[%d]' % (src, T, k); y = '%s.%s[%d]' % (src, T, k + 1)
+            else:
+                x = 'a.%s[%d]' % (T, i); y = 'b.%s[%d]' % (T, i)
+            if cmp: s += 'r.%s[%d]=(%s%s%s)? %s : 0; ' % (IT, i, x, cmp, y, '~0ull' if sz else '0xFFFFFFFFu')
+            elif sel == 6: s += 'r.f[%d]=vmaxnm32_(%s,%s); ' % (i, x, y)
+            elif sel == 7: s += 'r.f[%d]=vminnm32_(%s,%s); ' % (i, x, y)
+            else: s += 'r.f[%d]=vl_fop2_32(%d,%s,%s); ' % (i, sel, x, y)
+        return s + _tail(Q, rd)
+    if size == 3 and not Q: return None
+    eb = 8 << size; n = (128 if Q else 64) // eb; UT = _UT[size]; ST = _ST[size]; C = _UC[size]; ones = _ONES[size]
+    s = hd
+    if op in (0x14, 0x15):
+        if eb == 64: return None
+        T = UT if U else ST; mx = op == 0x14
+        for i in range(n):
+            h = n // 2; src = 'a' if i < h else 'b'; k = (i if i < h else i - h) * 2
+            x = '%s.%s[%d]' % (src, T, k); y = '%s.%s[%d]' % (src, T, k + 1)
+            s += 'r.%s[%d]=(%s)(%s%s%s? %s : %s); ' % (UT, i, C, x, '>' if mx else '<', y, x, y)
+        return s + _tail(Q, rd)
+    for i in range(n):
+        ua = 'a.%s[%d]' % (UT, i); ub = 'b.%s[%d]' % (UT, i); sa = 'a.%s[%d]' % (ST, i); sb = 'b.%s[%d]' % (ST, i)
+        if op == 0x11: e = '(%s==%s)? %s : 0' % (ua, ub, ones) if U else '(%s&%s)? %s : 0' % (ua, ub, ones)
+        elif op == 0x06: e = '(%s>%s)? %s : 0' % ((ua, ub, ones) if U else (sa, sb, ones))
+        elif op == 0x07: e = '(%s>=%s)? %s : 0' % ((ua, ub, ones) if U else (sa, sb, ones))
+        elif op == 0x13 and not U and eb < 64: e = '(%s)((u64)%s*(u64)%s)' % (C, ua, ub)
+        else: return None
+        s += 'r.%s[%d]=%s; ' % (UT, i, e)
+    return s + _tail(Q, rd)
+
+
+def _f_2misc(w, Q, U, size, rd, rn):
+    op = (w >> 12) & 31; sz = size & 1; hi = size >> 1
+    hd = '{ V128 a=c->v[%d], r; r.d[0]=0; r.d[1]=0; ' % rn
+    if 0x0C <= op <= 0x0F and hi:
+        if sz and not Q: return None
+        n = 2 if sz else (4 if Q else 2); T = 'df' if sz else 'f'; IT = 'd' if sz else 's'
+        ones = '~0ull' if sz else '0xFFFFFFFFu'; s = hd
+        for i in range(n):
+            if op == 0x0F:
+                if U: s += 'r.%s[%d]=a.%s[%d]^%s; ' % (IT, i, IT, i, '0x8000000000000000ull' if sz else '0x80000000u')
+                else: s += 'r.%s[%d]=a.%s[%d]&%s; ' % (IT, i, IT, i, '0x7FFFFFFFFFFFFFFFull' if sz else '0x7FFFFFFFu')
+                continue
+            cmp = {(0x0C, 0): '>', (0x0C, 1): '>=', (0x0D, 0): '==', (0x0D, 1): '<=', (0x0E, 0): '<'}.get((op, U))
+            if cmp is None: return None
+            s += 'r.%s[%d]=(a.%s[%d]%s0)? %s : 0; ' % (IT, i, T, i, cmp, ones)
+        return s + _tail(Q, rd)
+    if op >= 0x16:
+        if op in (0x16, 0x17) and not hi: return None
+        if sz: return None
+        k = (U << 6) | (hi << 5) | op; n = 4 if Q else 2
+        rmode = {0x18: 0, 0x38: 1, 0x19: 2, 0x39: 3, 0x58: 4}.get(k)
+        if rmode is not None: f = lambda i: 'r.f[%d]=vl_frint32(a.f[%d],%d); ' % (i, i, rmode)
+        elif k == 0x3D: f = lambda i: 'r.f[%d]=vl_recpe32(a.f[%d]); ' % (i, i)
+        else: return None
+        return hd + ''.join(f(i) for i in range(n)) + _tail(Q, rd)
+    if op in (0x12, 0x14) or (op == 0x13 and U):
+        if not (op == 0x12 and not U and size < 3): return None
+        eb = 8 << size; m = 64 // eb; off = m if Q else 0
+        s = '{ V128 a=c->v[%d], o; ' % rn + ('o=c->v[%d]; ' % rd if Q else 'o.d[0]=0; o.d[1]=0; ')
+        for i in range(m): s += 'o.%s[%d]=(%s)a.%s[%d]; ' % (_UT[size], i + off, _UC[size], _UT[size + 1], i)
+        return s + _tail(Q, rd, 'o')
+    if op in (0x02, 0x06): return None
+    if size == 3 and not Q: return None
+    eb = 8 << size; n = (128 if Q else 64) // eb; UT = _UT[size]; ST = _ST[size]; C = _UC[size]; ones = _ONES[size]
+    k = (U << 5) | op; s = hd
+    for i in range(n):
+        sa = 'a.%s[%d]' % (ST, i)
+        if k == 0x00:
+            if eb >= 64: return None
+            per = 64 // eb; base = i - (i % per); e = 'a.%s[%d]' % (UT, base + per - 1 - (i % per))
+        elif k == 0x05:
+            if size: return None
+            e = '(u8)__builtin_popcount(a.b[%d])' % i
+        elif k == 0x25:
+            if size: return None
+            e = '(u8)~a.b[%d]' % i
+        elif k in (0x08, 0x28, 0x09, 0x29, 0x0A):
+            e = '(%s%s0)? %s : 0' % (sa, {0x08: '>', 0x28: '>=', 0x09: '==', 0x29: '<=', 0x0A: '<'}[k], ones)
+        elif k == 0x0B: e = '(%s)(%s<0? 0-(u64)%s : (u64)%s)' % (C, sa, sa, sa)
+        elif k == 0x2B: e = '(%s)(0-(u64)%s)' % (C, sa)
+        else: return None
+        s += 'r.%s[%d]=%s; ' % (UT, i, e)
+    return s + _tail(Q, rd)
+
+
+def _f_across(w, Q, U, size, rd, rn):
+    op = (w >> 12) & 31
+    if op in (0x0C, 0x0F): return None
+    if size == 3 or (size == 2 and not Q): return None
+    eb = 8 << size; n = (128 if Q else 64) // eb; UT = _UT[size]; ST = _ST[size]
+    s = '{ V128 a=c->v[%d], r; r.d[0]=0; r.d[1]=0; ' % rn
+    if op == 0x03:
+        T = UT if U else ST
+        s += '%s s_=0; ' % ('u64' if U else 'i64') + ''.join('s_+=a.%s[%d]; ' % (T, i) for i in range(n))
+        s += 'r.%s[0]=(%s)s_; ' % (_UT[size + 1], _UC[size + 1])
+    elif op in (0x0A, 0x1A):
+        T = UT if U else ST; mx = op == 0x0A
+        s += '%s m_=a.%s[0]; ' % ('u64' if U else 'i64', T)
+        s += ''.join('if(a.%s[%d]%sm_) m_=a.%s[%d]; ' % (T, i, '>' if mx else '<', T, i) for i in range(1, n))
+        s += 'r.%s[0]=(%s)m_; ' % (UT, _UC[size])
+    elif op == 0x1B and not U:
+        s += 'u64 s_=0; ' + ''.join('s_+=a.%s[%d]; ' % (UT, i) for i in range(n)) + 'r.%s[0]=(%s)s_; ' % (UT, _UC[size])
+    else: return None
+    return s + 'c->v[%d]=r; }' % rd
+
+
+def fast_simd2(g):
+    w = g.w
+    Q = (w >> 30) & 1; U = (w >> 29) & 1; size = (w >> 22) & 3
+    rd, rn, rm = w & 31, (w >> 5) & 31, (w >> 16) & 31
+    # the same order as swr_simd's dispatcher: a word goes to the first group whose mask it matches
+    if (w & 0x9F200400) == 0x0E200400: return _f_3same(w, Q, U, size, rd, rn, rm)
+    if (w & 0xDF200400) == 0x5E200400 or (w & 0x9F200C00) == 0x0E200000 or (w & 0xDF200C00) == 0x5E200000: return None
+    if (w & 0x9F3E0C00) == 0x0E200800: return _f_2misc(w, Q, U, size, rd, rn)
+    if (w & 0xDF3E0C00) == 0x5E200800: return None
+    if (w & 0x9F3E0C00) == 0x0E300800: return _f_across(w, Q, U, size, rd, rn)
+    if (w & 0xDF3E0C00) == 0x5E300800: return None
+    if (w & 0x9FE08400) == 0x0E000400: return None
+    if (w & 0xFFE0FC00) == 0x5E000400:   # scalar DUP (MOV s/d/h/b, Vn.T[i])
+        imm5 = (w >> 16) & 31; sz = 0
+        while sz < 4 and not (imm5 >> sz) & 1: sz += 1
+        if sz > 3: return None
+        return '{ V128 r; r.d[0]=0; r.d[1]=0; r.%s[0]=c->v[%d].%s[%d]; c->v[%d]=r; }' % (_UT[sz], rn, _UT[sz], imm5 >> (sz + 1), rd)
+    if (w & 0x9FF80400) == 0x0F000400:   # MOVI / MVNI / ORR / BIC / FMOV (vector, immediate)
+        op = U; cmode = (w >> 12) & 15; o2 = (w >> 11) & 1; imm8 = (((w >> 16) & 7) << 5) | ((w >> 5) & 31)
+        if o2 or (cmode == 15 and op and not Q): return None
+        imm = _vexpand_imm(op, cmode, imm8)
+        if cmode < 12 and (cmode & 1):
+            if not op: return 'c->v[%d].d[0]|=0x%XULL; c->v[%d].d[1]=%s;' % (rd, imm, rd, ('c->v[%d].d[1]|0x%XULL' % (rd, imm)) if Q else '0')
+            return 'c->v[%d].d[0]&=0x%XULL; c->v[%d].d[1]=%s;' % (rd, ~imm & 0xFFFFFFFFFFFFFFFF, rd, ('c->v[%d].d[1]&0x%XULL' % (rd, ~imm & 0xFFFFFFFFFFFFFFFF)) if Q else '0')
+        if op and cmode not in (14, 15): imm = ~imm & 0xFFFFFFFFFFFFFFFF
+        return 'c->v[%d].d[0]=0x%XULL; c->v[%d].d[1]=%s;' % (rd, imm, rd, ('0x%XULL' % imm) if Q else '0')
+    if (w & 0x9F800400) == 0x0F000400:   # shift by immediate: SHL only
+        immh = (w >> 19) & 15; immb = (w >> 16) & 7; op = (w >> 11) & 31
+        if not immh or U or op != 0x0A: return None
+        sz = 3
+        while sz >= 0 and not (immh >> sz) & 1: sz -= 1
+        eb = 8 << sz; sh = ((immh << 3) | immb) - eb
+        if sz == 3 and not Q: return None
+        n = (128 if Q else 64) // eb
+        s = '{ V128 a=c->v[%d], r; r.d[0]=0; r.d[1]=0; ' % rn
+        s += ''.join('r.%s[%d]=(%s)((u64)a.%s[%d]<<%d); ' % (_UT[sz], i, _UC[sz], _UT[sz], i, sh) for i in range(n))
+        return s + _tail(Q, rd)
+    if (w & 0xDF800400) == 0x5F000400 or (w & 0x9F000400) == 0x0F000000 or (w & 0xDF000400) == 0x5F000000: return None
+    if (w & 0xBF208C00) == 0x0E000800:   # UZP / TRN / ZIP
+        op = (w >> 12) & 7
+        if (size == 3 and not Q) or (op & 3) == 0: return None
+        eb = 8 << size; n = (128 if Q else 64) // eb; h = n // 2; part = (op >> 2) & 1; T = _UT[size]
+        s = '{ V128 a=c->v[%d], b=c->v[%d], r; r.d[0]=0; r.d[1]=0; ' % (rn, rm)
+        for i in range(n):
+            if op & 3 == 1:
+                k = 2 * i + part; src = ('a', k) if k < n else ('b', k - n)
+            elif op & 3 == 2:
+                p = i // 2 * 2 + part; src = ('b', p) if i & 1 else ('a', p)
+            else:
+                base = part * h; src = ('b', base + i // 2) if i & 1 else ('a', base + i // 2)
+            s += 'r.%s[%d]=%s.%s[%d]; ' % (T, i, src[0], T, src[1])
+        return s + 'c->v[%d]=r; }' % rd
+    if (w & 0xBFE08400) == 0x2E000000:   # EXT
+        imm4 = (w >> 11) & 15
+        if not Q and imm4 & 8: return None
+        return '{ u8 t_[32]; memcpy(t_,&c->v[%d],16); memcpy(t_+%d,&c->v[%d],16); V128 r; r.d[0]=0; r.d[1]=0; memcpy(&r,t_+%d,%d); c->v[%d]=r; }' % (
+            rn, 16 if Q else 8, rm, imm4, 16 if Q else 8, rd)
+    return None
+
+
+def fast_ldst1(g):
+    """LD1 / ST1 (single lane, one register) and LD1R, as simd_ldst does them"""
+    w = g.w
+    Q = (w >> 30) & 1; L = (w >> 22) & 1; post = (w >> 23) & 1; rm = (w >> 16) & 31; rn = (w >> 5) & 31; rt = w & 31
+    R = (w >> 21) & 1; op = (w >> 13) & 7; S = (w >> 12) & 1; size = (w >> 10) & 3
+    if not (w >> 24) & 1 or R or op & 1: return None
+    sc = op >> 1
+    if sc == 3:
+        if not L or S: return None
+        eb = 8 << size; n = (128 if Q else 64) // eb
+        body = '%s v_=%s(a_); V128 r; r.d[0]=0; r.d[1]=0; ' % (_UC[size], _RDM[size]) + ''.join('r.%s[%d]=v_; ' % (_UT[size], i) for i in range(n)) + 'c->v[%d]=r; ' % rt
+        total = eb // 8
+    else:
+        if sc == 0: esz = 0; idx = (Q << 3) | (S << 2) | size
+        elif sc == 1:
+            if size & 1: return None
+            esz = 1; idx = (Q << 2) | (S << 1) | (size >> 1)
+        else:
+            if size & 2: return None
+            if size & 1:
+                if S: return None
+                esz = 3; idx = Q
+            else: esz = 2; idx = (Q << 1) | S
+        if L: body = 'c->v[%d].%s[%d]=%s(a_); ' % (rt, _UT[esz], idx, _RDM[esz])
+        else: body = '%s(a_,c->v[%d].%s[%d]); ' % (_WRM[esz], rt, _UT[esz], idx)
+        total = 1 << esz
+    s = '{ u64 a_=c->x[%d]; %s' % (rn, body)
+    if post: s += 'c->x[%d]=a_+%s; ' % (rn, str(total) if rm == 31 else 'c->x[%d]' % rm)
+    return s + '}'
+
 @ins('SIMD_DP', '0 x x 0 111 x xxxxxxxxxxxxxxxxxxxxxxxx')
 def _(g):
     if g.static:
-        f = fast_simd(g)
+        f = fast_simd(g) or fast_simd2(g)
         if f: return f
     return simd_fallback(g)
 
 
 @ins('SIMD_DP2', '0 1 x 1 111 x xxxxxxxxxxxxxxxxxxxxxxxx')
 def _(g):
+    if g.static:
+        f = fast_simd2(g)   # (starfox) scalar DUP; the other scalar forms return None
+        if f: return f
     return simd_fallback(g)
 
 
