@@ -198,8 +198,12 @@ extern void r3d_pending_flush(void); extern int r3d_pending_on(void);
 
 u64 g_meth_n;   /* methods processed (performance.txt) */
 int g_edenvk_want;   /* renderer=vulkan in the .ini (edenvk.h) */
+/* (starfox) SWR_EVK_LOCK_BATCH=<n>: the renderer lock is taken once per pushbuffer and given back every n methods
+   (each method took and released it: ~6% of the GPU thread on VM 102). 0/unset = off */
+static int g_lb=-1; static __thread int g_lb_held, g_lb_n; extern void edenvk_hold(int on);
 static void call_method(GpuChannel* ch, u32 sub, u32 m, u32 v, int last){
   g_meth_n++;
+  if(g_lb_held && ++g_lb_n>=g_lb){ g_lb_n=0; edenvk_hold(0); edenvk_hold(1); }
   { static int lg=-1, n, cap; if(lg<0){ extern u64 g_title_id; lg= !getenv("SWR_TRACE_OFF") && (getenv("SWR_METH_LOG") || (g_title_id>>56)==0x04); cap= getenv("SWR_METH_LOG")? 40000 : 3000; }   /* Switch 2: the first GPU methods go to the log */
     if(lg && n<cap && m!=0x46){ n++; LOG("meth ch%u sub%u cls %x m %x v %x\n",ch->id,sub,ch->sub_class[sub],m,v); } }
   { static int on=-1, n2; static u64 t0, after; if(on<0){ const char* e=getenv("SWR_METH_AFTER"); on= e!=NULL; after= e? strtoull(e,NULL,10)*1000000000ull : 0; t0=plat_ns(); }   /* debug: methods of one channel after N seconds */
@@ -224,7 +228,15 @@ static void call_method(GpuChannel* ch, u32 sub, u32 m, u32 v, int last){
 }
 
 /* returns the words used: all of them, or fewer when a wait parked the channel (ch->stop) */
+static u32 run_pushbuffer_(GpuChannel* ch, const u32* w, u32 n);
 static u32 run_pushbuffer(GpuChannel* ch, const u32* w, u32 n){
+  if(g_lb<0){ const char* e=getenv("SWR_EVK_LOCK_BATCH"); g_lb= e? atoi(e) : 0; if(g_lb<0) g_lb=0; }
+  extern int g_edenvk_on;
+  if(!g_lb || !g_edenvk_on || g_lb_held) return run_pushbuffer_(ch,w,n);
+  edenvk_hold(1); g_lb_held=1; g_lb_n=0;
+  u32 r=run_pushbuffer_(ch,w,n);
+  g_lb_held=0; edenvk_hold(0); return r; }
+static u32 run_pushbuffer_(GpuChannel* ch, const u32* w, u32 n){
   /* method batches can spill into the next GPFIFO entry (hw does this, yuzu's DmaPusher too). keep the batch state
      across entries or the leftover data gets parsed as headers */
   u32 i=0;
@@ -317,6 +329,7 @@ static int chan_pump(GpuChannel* ch){
     r3d_pending_flush(); gpu_flush(ch);
     { extern int g_edenvk_on; extern void edenvk_submit_end(void); if(g_edenvk_on) edenvk_submit_end(); }
     ch->psq=s->next; if(!ch->psq) ch->psq_tail=NULL;
+    { extern int swr_tl_on(void); extern void swr_tl_add(u32,u64,u64,u64,u64,u64); if(swr_tl_on()){ u64 t=plat_ns(); swr_tl_add(0x1002,t,t,s->syncpt,s->incs,ch->id); } }   /* SWR_TIMELINE: submit done */
     free(s->ent); if(g_sub_done) g_sub_done(s->syncpt,s->incs); free(s); }
   return 0; }
 
@@ -326,7 +339,8 @@ int gpu_chan_submit(u64* e, u32 n, u32 channel, u32 incs, u32 wait_id, u32 wait_
   GpuChannel* ch=chan_get(channel);
   PSub* s=calloc(1,sizeof *s); s->ent=e; s->n=n; s->syncpt=channel; s->incs=incs; s->wait_id=wait_id; s->wait_val=wait_val;
   if(ch->psq_tail) ((PSub*)ch->psq_tail)->next=s; else ch->psq=s; ch->psq_tail=s;
-  int busy=chan_pump(ch);
+  int busy; { extern int swr_tl_on(void); extern void swr_tl_add(u32,u64,u64,u64,u64,u64);
+    if(swr_tl_on()){ u64 t0=plat_ns(); busy=chan_pump(ch); swr_tl_add(0x1000,t0,plat_ns(),ch->id,busy,0); } else busy=chan_pump(ch); }
   if(busy){ int k=0; for(;k<g_nparked;k++) if(g_parked[k]==ch) break; if(k==g_nparked && g_nparked<64) g_parked[g_nparked++]=ch; }
   pm_unlock(&g_gpulock);
   extern int gpu_chan_pump_all(void); return gpu_chan_pump_all(); }

@@ -20,5 +20,6 @@ void edenvk_submit_begin(void);
 void edenvk_submit_end(void);
 void edenvk_sync(void);
 void edenvk_flush_gpu(u64 gva, u64 size);   /* (starfox) write GPU changes in that range back to guest memory */
+void edenvk_hold(int on);   /* (starfox) take / release the renderer lock around a batch of methods (SWR_EVK_LOCK_BATCH) */
 void edenvk_present(u64 addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const int crop[4]);
 #endif

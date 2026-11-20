@@ -1108,6 +1108,38 @@ void swr_simd_note(u32 w){ unsigned i=(w*0x9E3779B1u)>>15;
       for(int q=0;q<ni;q++) fprintf(stderr,"simd %08x %llu\n",g_sn[idx[q]].w-1,(unsigned long long)g_sn[idx[q]].n);
       for(unsigned j=0;j<SN_N;j++){ g_sn[j].n=0; } g_sn_tot=0; }
     pthread_mutex_unlock(&g_sn_m); } }
+/* (starfox, debug) SWR_TIMELINE=<start s>:<length s>:<file>: every SVC of every guest thread (begin, end, x0, x1, caller),
+   the GPU thread's channel pumps and the presents, for that window, written as a Chrome/Perfetto trace (JSON; open it in
+   ui.perfetto.dev or read it with a script). To see which thread waits on which in a frame: the frame is paced by a chain */
+typedef struct { u64 t0, t1, a0, a1, lr; u32 tid, kind; } TlEv;   /* kind: SVC number, 0x1000 GPU pump, 0x1001 present */
+#define TL_N (1u<<21)
+static TlEv* g_tl; static volatile u64 g_tl_w; static u64 g_tl_from, g_tl_to, g_tl_base; static int g_tl_on=-1; static char g_tl_path[512];
+int swr_tl_on(void){
+  if(g_tl_on<0){ g_tl_on=0; const char* e=getenv("SWR_TIMELINE"); double a=0,b=0; char f[512]={0};
+    if(e && sscanf(e,"%lf:%lf:%511s",&a,&b,f)==3){ g_tl=calloc(TL_N,sizeof(TlEv)); if(g_tl){ g_tl_base=plat_ns(); g_tl_from=(u64)(a*1e9); g_tl_to=(u64)((a+b)*1e9); snprintf(g_tl_path,sizeof g_tl_path,"%s",f); g_tl_on=1; } } }
+  return g_tl_on; }
+static void tl_dump(void){
+  FILE* o=fopen(g_tl_path,"w"); if(!o) return; u64 n=g_tl_w; if(n>TL_N) n=TL_N;
+  fprintf(o,"{\"traceEvents\":[\n"); int first=1;
+  /* thread names */
+  { DIR* d=opendir("/proc/self/task"); struct dirent* e; if(d){ while((e=readdir(d))){ if(e->d_name[0]=='.') continue; char p[64], nm[32]={0}; snprintf(p,sizeof p,"/proc/self/task/%s/comm",e->d_name);
+        FILE* f=fopen(p,"r"); if(!f) continue; if(fgets(nm,sizeof nm,f)){} fclose(f); nm[strcspn(nm,"\n")]=0;
+        fprintf(o,"%s{\"ph\":\"M\",\"name\":\"thread_name\",\"pid\":1,\"tid\":%s,\"args\":{\"name\":\"%s\"}}",first?"":",\n",e->d_name,nm); first=0; } closedir(d); } }
+  for(u64 i=0;i<n;i++){ TlEv* v=&g_tl[i]; if(!v->t0) continue;
+    const char* nm= v->kind==0x1000? "gpu pump" : v->kind==0x1001? "present" : NULL; char b[32]; if(!nm){ snprintf(b,sizeof b,"svc %02x",v->kind); nm=b; }
+    fprintf(o,"%s{\"ph\":\"X\",\"name\":\"%s\",\"pid\":1,\"tid\":%u,\"ts\":%.3f,\"dur\":%.3f,\"args\":{\"a0\":\"%llx\",\"a1\":\"%llx\",\"lr\":\"%llx\"}}",
+      first?"":",\n",nm,v->tid,v->t0/1e3,(v->t1-v->t0)/1e3,(unsigned long long)v->a0,(unsigned long long)v->a1,(unsigned long long)v->lr); first=0; }
+  fprintf(o,"\n]}\n"); fclose(o); fprintf(stderr,"timeline: %llu events written to %s\n",(unsigned long long)n,g_tl_path); }
+void swr_tl_add(u32 kind, u64 t0, u64 t1, u64 a0, u64 a1, u64 lr){
+  static int dumped;
+  u64 r0= t0>g_tl_base? t0-g_tl_base : 0; if(r0<g_tl_from) return;
+  if(r0>=g_tl_to){ if(!__atomic_exchange_n(&dumped,1,__ATOMIC_ACQ_REL)) tl_dump(); return; }
+  u64 i=__atomic_fetch_add(&g_tl_w,1,__ATOMIC_RELAXED); if(i>=TL_N) return;
+  TlEv* v=&g_tl[i]; v->t1=t1; v->a0=a0; v->a1=a1; v->lr=lr; v->tid=(u32)syscall(SYS_gettid); v->kind=kind; __atomic_store_n(&v->t0,t0,__ATOMIC_RELEASE); }
+/* (starfox, debug) hand-patched probes in generated code: the first 60 calls per tag, then every 200th */
+void swr_dbg4(const char* tag, unsigned long long a, unsigned long long b, unsigned long long c2, unsigned long long d){
+  static int n[16]; static const char* tg[16]; int k=0; for(;k<16 && tg[k] && tg[k]!=tag;k++); if(k==16) return; tg[k]=tag;
+  int i=n[k]++; if(i<60 || i%200==0) fprintf(stderr,"dbg %s #%d: %llx %llx %llx %llx\n",tag,i,a,b,c2,d); }
 void swr_tick_caller(void* ra, void* ra2){
   static int on=-1; if(on<0) on= getenv("SWR_TICK_CALLERS")!=NULL; if(!on) return;
   pthread_mutex_lock(&g_tc_m);

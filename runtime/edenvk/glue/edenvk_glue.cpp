@@ -291,6 +291,9 @@ void edenvk_map(u64 gva, u64 cpu, u64 size) {
 /* (starfox) SWR_MME_DMA_FLUSH: before a macro reads its parameters from memory (MME_DMA_READ_FIFOED: indirect draw
    counts, often written by a GPU compute pass), have Eden write back what the GPU changed in that range, so the read
    sees the current values and not the guest copy from before the dispatch */
+// (starfox) SWR_EVK_LOCK_BATCH: run_pushbuffer (gpu.c) holds the (recursive) renderer lock across a batch of methods, so
+// edenvk_method's own lock is only a re-entry; released between batches so present and map/unmap aren't held up
+void edenvk_hold(int on) { if (!g) return; if (on) g->lk.lock(); else g->lk.unlock(); }
 void edenvk_flush_gpu(u64 gva, u64 size) {
     if (!g) return;
     SwrTimedLock lock_{g->lk, "edenvk_flush_gpu"};

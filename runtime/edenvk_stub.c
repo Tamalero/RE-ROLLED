@@ -18,4 +18,5 @@ void edenvk_submit_begin(void){}
 void edenvk_submit_end(void){}
 void edenvk_sync(void){}
 void edenvk_flush_gpu(u64 gva, u64 size){ (void)gva; (void)size; }
+void edenvk_hold(int on){ (void)on; }
 void edenvk_present(u64 a, u32 w, u32 h, u32 p, u32 l, u32 b, u32 f, const int crop[4]){ (void)a;(void)w;(void)h;(void)p;(void)l;(void)b;(void)f;(void)crop; }

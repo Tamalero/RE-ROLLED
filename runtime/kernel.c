@@ -900,7 +900,9 @@ void swr_svc(CPU* c, u32 imm){
     if(ws && (ws==2 || imm==0x0B || imm==0x18 || imm==0x1A || imm==0x1C || imm==0x34)){   /* SWR_WAIT_STATS=2: every SVC */
       u64 lr=c->x[30], fp=c->x[29], lr2= (fp>=AS_BASE && fp+16<AS_SIZE && !(fp&7))? gr64(fp+8) : 0;
       u64 t0=plat_ns(); swr_svc_(c,imm); ws_add(kthread_cur(),imm,lr,lr2,plat_ns()-t0); }
-    else swr_svc_(c,imm); }
+    else { extern int swr_tl_on(void); extern void swr_tl_add(u32,u64,u64,u64,u64,u64);
+      if(swr_tl_on()){ u64 t0=plat_ns(); swr_svc_(c,imm); swr_tl_add(imm,t0,plat_ns(),a0,a1,c->x[30]); }   /* SWR_TIMELINE */
+      else swr_svc_(c,imm); } }
   { KThread* t=kthread_cur(); if(t){ u32 k=t->svc_hist_n;
       if(k && t->svc_hist[(k-1)%24].imm==imm && t->svc_hist[(k-1)%24].lr==c->x[30]) t->svc_hist[(k-1)%24].n++;
       else { typeof(&t->svc_hist[0]) h=&t->svc_hist[k%24]; h->imm=imm; h->lr=c->x[30]; h->a[0]=a0; h->a[1]=a1; h->a[2]=a2; h->a[3]=a3; h->n=1; t->svc_hist_n=k+1;

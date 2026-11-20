@@ -267,6 +267,7 @@ static u64 g_fh[200]; static u8 g_fs[200][0x100]; static int g_fn;   /* (starfox
 static int vi2_present(Vi2* v, Vi2Client* s, IpcCtx* c){
   { static u64 n=0; extern void swr_watch_tick(u64); swr_watch_tick(++n); }   /* (starfox, debug) SWR_WATCH_WRITE */
   { extern void swr_realtime_step(void); swr_realtime_step(); }   /* (starfox) SWR_RT_STEP / SWR_RT_LOG */
+  { extern int swr_tl_on(void); extern void swr_tl_add(u32,u64,u64,u64,u64,u64); if(swr_tl_on()){ u64 t=plat_ns(); swr_tl_add(0x1001,t,t,0,0,0); } }   /* SWR_TIMELINE */
   u32 slot=W(c,4)&0xFF; if(!s->has_display || slot>=15) return K_INVSTATE;
   NsImage* im=image_find(W(c,5)); if(!im || !im->window_pool) return K_NOTFOUND;
   u32 fence=~W(c,22), fval=W(c,24);
