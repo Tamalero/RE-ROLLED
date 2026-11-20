@@ -120,6 +120,7 @@ void swr_fpcr_apply(CPU* c){
   if(c->fpcr&(1u<<24)) mx|=0x8040;                        /* FZ -> FTZ+DAZ */
   static const u32 rm[4]={0,0x4000,0x2000,0x6000}; mx|=rm[(c->fpcr>>22)&3];
   __asm__ __volatile__("ldmxcsr %0"::"m"(mx));
+  { extern void swr_fpe_thread(void); swr_fpe_thread(); }   /* (debug) SWR_FPE_ALL, off by default */
 #else
   (void)c;
 #endif

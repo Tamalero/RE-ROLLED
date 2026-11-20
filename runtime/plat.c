@@ -569,7 +569,8 @@ static struct { void* pc; unsigned cnt; } g_ww_pcs[WW_NPC]; static volatile int 
 static volatile unsigned long long g_ww_present, g_ww_armed_at;
 static __thread u8* t_ww_page; static __thread u8* t_ww_addr; static __thread void* t_ww_pc;
 static void ww_disarm(void){
-  if(!g_ww_on) return; g_ww_on=0; mprotect(g_ww_lo,(size_t)(g_ww_hi-g_ww_lo),PROT_READ|PROT_WRITE);
+  if(!g_ww_on) return; mprotect(g_ww_lo,(size_t)(g_ww_hi-g_ww_lo),PROT_READ|PROT_WRITE); g_ww_on=0;   /* unprotect FIRST: a writer
+     faulting between the two would otherwise be refused by ww_catch and crash the game (run infA) */
   fprintf(stderr,"watch: disarmed, %d writer pcs:\n",g_ww_npc);
   for(int i=0;i<g_ww_npc;i++){ Dl_info di; unsigned long long off=0; if(dladdr(g_ww_pcs[i].pc,&di)) off=(unsigned long long)((u8*)g_ww_pcs[i].pc-(u8*)di.dli_fbase);
     fprintf(stderr,"watch:   pc +%llx  %u writes\n",off,g_ww_pcs[i].cnt); } }
@@ -606,6 +607,16 @@ void swr_watch_arm(unsigned long long a, unsigned long long sz);
 static __thread int t_fpe_on, t_fpe_step;
 /* SWR_FPE_TRAP=1: invalid only; =2: also divide-by-zero and overflow (si_code 3 / 4 in the log) */
 static u32 g_fpe_mask(void){ static int m=-1; if(m<0){ const char* e=getenv("SWR_FPE_TRAP"); m= e && atoi(e)>=2 ? (0x80|0x200|0x400) : 0x80; } return (u32)m; }
+/* SWR_FPE_ALL=1 (with SWR_FPE_TRAP=1|2): unmask on EVERY guest thread (called from swr_fpcr_apply at thread start and on FPCR
+   writes), to find where an inf/NaN is born when it comes from another thread than the effect graph's. Only game-library pcs
+   are logged, from SWR_FPE_FROM=<present> on (default 0); traps in host libraries are stepped over silently */
+void swr_fpe_thread(void){
+#if defined(__x86_64__)
+  static int all=-1; if(all<0) all= getenv("SWR_FPE_ALL")!=NULL;
+  if(!all || t_fpe_on) return; t_fpe_on=1;
+  u32 mx; __asm__ __volatile__("stmxcsr %0":"=m"(mx)); mx&=~0x3fu; mx&=~g_fpe_mask(); __asm__ __volatile__("ldmxcsr %0"::"m"(mx));
+#endif
+}
 void swr_dbg_nan(CPU* c, u64 site){
   static int n;
 #if defined(__x86_64__)
@@ -629,7 +640,131 @@ void swr_dbg_nan(CPU* c, u64 site){
   if(!armed && getenv("SWR_DBG_NAN_ARM")){ armed=1; u64 src= (a!=a)? c->x[22] : c->x[21]; swr_watch_arm(src&~0xFFFull,0x1000ull); }
 }
 
+/* (starfox, debug) SWR_DBG_MUL=<present>: hand-inserted at the entry of F_13E7C620 (effect-graph stream multiply out[i]=a[i]*b[i],
+   x0=a x1=b x2=out w3=n; StarFox_build/code_1621.c, orig kept as .orig): from that present on, the first calls whose a or b holds
+   an inf/NaN are logged (stream addresses, caller, the values around it). SWR_DBG_MUL_ARM=1 arms the write watch on the page of
+   the first -inf found (pair with SWR_WATCH_VAL=ff800000) so its writer shows up on the next frame */
+void swr_dbg_mul(CPU* c){
+  static long long from=-1; static int n;
+  if(from<0){ const char* e=getenv("SWR_DBG_MUL"); from= e? atoll(e) : (1ll<<60); }
+  if((long long)g_ww_present<from || n>=40) return;
+  extern u8* g_mem; u32 cnt=(u32)c->x[3]; if(cnt>65536) cnt=65536;
+  if(c->x[0]<0x10000 || c->x[0]+4ull*cnt>=(1ull<<40) || c->x[1]<0x10000 || c->x[1]+4ull*cnt>=(1ull<<40)) return;
+  const u32* A=(const u32*)(g_mem+c->x[0]); const u32* B=(const u32*)(g_mem+c->x[1]);
+  for(u32 i=0;i<cnt;i++){
+    int ia=(A[i]&0x7f800000u)==0x7f800000u, ib=(B[i]&0x7f800000u)==0x7f800000u; if(!ia && !ib) continue;
+    n++; float fa,fb; memcpy(&fa,&A[i],4); memcpy(&fb,&B[i],4);
+    fprintf(stderr,"mul p%llu: a=%llx b=%llx out=%llx n=%u lr=%llx  i=%u a=%08x(%g) b=%08x(%g) | x19=%llx x20=%llx x21=%llx x22=%llx x23=%llx x24=%llx\n",
+      (unsigned long long)g_ww_present,(unsigned long long)c->x[0],(unsigned long long)c->x[1],(unsigned long long)c->x[2],(u32)c->x[3],
+      (unsigned long long)c->x[30],i,A[i],fa,B[i],fb,(unsigned long long)c->x[19],(unsigned long long)c->x[20],(unsigned long long)c->x[21],
+      (unsigned long long)c->x[22],(unsigned long long)c->x[23],(unsigned long long)c->x[24]);
+    fprintf(stderr,"mul   a[0..]:"); for(u32 k=0;k<cnt && k<12;k++){ float f; memcpy(&f,&A[k],4); fprintf(stderr," %g",f); }
+    fprintf(stderr,"\nmul   b[0..]:"); for(u32 k=0;k<cnt && k<12;k++){ float f; memcpy(&f,&B[k],4); fprintf(stderr," %g",f); } fprintf(stderr,"\n");
+    static int armed; if(!armed && getenv("SWR_DBG_MUL_ARM")){ armed=1; u64 at= ia? c->x[0]+4ull*i : c->x[1]+4ull*i;
+      fprintf(stderr,"mul: arming the watch on %llx\n",(unsigned long long)at); swr_watch_arm(at&~0xFFFull,0x1000ull); }
+    return; }
+}
+
+/* (starfox, debug) SWR_DBG_VM=<present>: hand-inserted at the entry of F_13A15C40 (the effect "vscript" interpreter: one
+   instruction per call; ctx=x0, ip=[ctx+64] -> u32 opcode then u32 operand words; a register word w maps to the 24-byte record
+   [ctx+72] + (w + (w>=[ctx+260]? [260]-[256]:0) + (w>=[ctx+268]? [268]-[264]:0) - [ctx+248])*24 = {u64 data, u32, u32 width};
+   element count [ctx+520]; layout read from the add handler F_13A2D320: ip[0] = shape (its width = components), ip[1] = dst,
+   ip[2], ip[3] = sources). Before each instruction the PREVIOUS one is checked, in-count lanes only (padding lanes ignored):
+   "vm CREATE" = its dst went finite -> inf/NaN while both sources were finite. StarFox_build/code_1584.c, orig kept as .orig */
+static int vm_okp(u64 p, u64 ctx){ return p>=0x10000 && p<(1ull<<40) && p+0x20000000ull>ctx && p<ctx+0x20000000ull; }
+static u64 vm_rec(u64 ctx, u32 w){
+  u32 b248=gr32(ctx+248), b256=gr32(ctx+256), b260=gr32(ctx+260), b264=gr32(ctx+264), b268=gr32(ctx+268);
+  u32 idx= w + (b260>w? 0u : b260-b256) + (b268>w? 0u : b268-b264) - b248;
+  if(idx>0x100000u) return 0; return gr64(ctx+72)+(u64)idx*24; }
+/* 1 = an in-count lane of that register holds inf/NaN, 0 = all finite, -1 = not a register we can read */
+static int vm_bad(u64 ctx, u32 w, u32 comps, u32 n, float* first){
+  u64 r=vm_rec(ctx,w); if(!vm_okp(r,ctx)) return -1;
+  u64 d=gr64(r); u32 wd=gr32(r+12); if(!vm_okp(d,ctx) || wd==0 || wd>0x10000u) return -1;
+  extern u8* g_mem; u32 ne= wd>1? (n<wd? n:wd) : 1;
+  { u32 v; memcpy(&v,g_mem+d,4); memcpy(first,&v,4); }
+  for(u32 k=0;k<comps;k++) for(u32 i=0;i<ne;i++){ u32 v; memcpy(&v,g_mem+d+4ull*((u64)k*wd+i),4); if((v&0x7f800000u)==0x7f800000u) return 1; }
+  return 0; }
+static __thread u64 t_vm_ctx, t_vm_ip; static __thread int t_vm_pre;
+/* SWR_DBG_VM_TRACE=1: after the first CALL-CREATE, the NEXT evaluation of that context is logged instruction by instruction
+   ("vt" lines: ip, opcode, every operand word and, for words that are registers, their first values after it ran) up to the
+   failing call, to follow the bad input backwards */
+static volatile u64 g_vt_ctx, g_vt_site, g_vt_last; static volatile int g_vt_state, g_vt_n;
+/* SWR_DBG_VM_RING=1: every thread keeps its last 512 executed instructions (operand words + first 3 values of each register
+   operand, taken after the instruction ran); the first 3 CALL-CREATEs dump the ring of that context ("vr" lines, oldest first,
+   ip relative to the failing call) = the dataflow that led to the bad input, in the same evaluation */
+#define VR_N 512
+typedef struct { u64 ctx, ip; u32 op; u8 nw, reg[9]; u32 w[9]; float v[9][3]; } VRec;
+static __thread VRec* t_vr; static __thread u32 t_vrp;
+static void vr_fill(u64 ctx, u64 ip){
+  if(!t_vr){ t_vr=(VRec*)calloc(VR_N,sizeof(VRec)); if(!t_vr) return; }
+  VRec* r=&t_vr[t_vrp++ % VR_N]; r->ctx=ctx; r->ip=ip; r->op=gr32(ip); int nw=(int)(r->op>>16)-1; if(nw<0) nw=0; if(nw>9) nw=9; r->nw=(u8)nw;
+  for(int k=0;k<nw;k++){ u32 w=gr32(ip+4+4ull*k); r->w[k]=w; r->reg[k]=0; u64 rc=vm_rec(ctx,w);
+    if(w<0x10000 && vm_okp(rc,ctx)){ u64 dd=gr64(rc); u32 wd=gr32(rc+12); if(vm_okp(dd,ctx) && wd && wd<=0x10000){ r->reg[k]=1;
+      for(int i=0;i<3;i++){ u32 v=gr32(dd+4ull*i); memcpy(&r->v[k][i],&v,4); } } } } }
+static void vr_dump(u64 ctx, u64 site){
+  if(!t_vr) return; fprintf(stderr,"vr begin ctx=%llx site=%llx\n",(unsigned long long)ctx,(unsigned long long)site);
+  for(u32 q=0;q<VR_N;q++){ VRec* r=&t_vr[(t_vrp+q)%VR_N]; if(r->ctx!=ctx || !r->ip) continue;
+    fprintf(stderr,"vr %+lld op=%u |",(long long)(r->ip-site),r->op&0xffff);
+    for(int k=0;k<r->nw;k++){ if(r->reg[k]) fprintf(stderr," %x:%g,%g,%g",r->w[k],r->v[k][0],r->v[k][1],r->v[k][2]); else fprintf(stderr," %x",r->w[k]); }
+    fprintf(stderr,"\n"); }
+  fprintf(stderr,"vr end\n"); }
+static void vt_log(u64 ctx, u64 ip){
+  u32 op=gr32(ip); int nw=(int)(op>>16)-1; if(nw<0) nw=0; if(nw>9) nw=9; u32 n=gr32(ctx+520);
+  fprintf(stderr,"vt %llx op=%u n=%u |",(unsigned long long)(ip-g_vt_site),op&0xffff,n);
+  for(int k=0;k<nw;k++){ u32 w=gr32(ip+4+4ull*k); u64 r=vm_rec(ctx,w);
+    if(w<0x10000 && vm_okp(r,ctx)){ u64 dd=gr64(r); u32 wd=gr32(r+12);
+      if(vm_okp(dd,ctx) && wd && wd<=0x10000){ fprintf(stderr," %x:",w); u32 ne= wd>1? 3 : 3;
+        for(u32 i=0;i<ne;i++){ float f; u32 v=gr32(dd+4ull*i); memcpy(&f,&v,4); fprintf(stderr,"%s%g",i?",":"",f); } fprintf(stderr,"/w%u",wd); continue; } }
+    fprintf(stderr," %x",w); }
+  fprintf(stderr,"\n"); }
+void swr_dbg_vm(CPU* c){
+  static long long from=-1; static int nlog;
+  if(from<0){ const char* e=getenv("SWR_DBG_VM"); from= e? atoll(e) : (1ll<<60); }
+  if((long long)g_ww_present<from || (nlog>=400 && g_vt_state!=1 && g_vt_state!=2)) return;
+  u64 ctx=c->x[0];
+  if(g_vt_state && ctx==g_vt_ctx && g_vt_state<3){
+    u64 now=gr64(ctx+64);
+    if(g_vt_state==1){ if(now<g_vt_last) g_vt_state=2; g_vt_last=now; }
+    else if(t_vm_ctx==ctx && g_vt_n<8000){ g_vt_n++; vt_log(ctx,t_vm_ip); if(t_vm_ip==g_vt_site){ g_vt_state=3; fprintf(stderr,"vt end\n"); } } }
+  { static int ring=-1; if(ring<0) ring= getenv("SWR_DBG_VM_RING")!=NULL; if(ring && t_vm_ctx) vr_fill(t_vm_ctx,t_vm_ip); }
+  if(t_vm_ctx && t_vm_ctx==ctx){            /* the previous instruction of this context has run: check its dst */
+    u64 ip=t_vm_ip; u32 op=gr32(ip), w0=gr32(ip+4), w1=gr32(ip+8), w2=gr32(ip+12), w3=gr32(ip+16);
+    u32 n=gr32(ctx+520); u64 r0=vm_rec(ctx,w0); u32 comps= vm_okp(r0,ctx)? gr32(r0+12) : 1; if(comps<1||comps>4) comps=1;
+    float f1=0,f2=0,f3=0; int d=vm_bad(ctx,w1,comps,n,&f1), a=vm_bad(ctx,w2,comps,n,&f2), b=vm_bad(ctx,w3,comps,n,&f3);
+    if((op&0xffff)==12){   /* math call: w0 shape, w1 dst, w2 type register, w3 method, sources w4..w(hi-2) */
+      int ns=(int)(op>>16)-5; if(ns<0) ns=0; if(ns>4) ns=4; int anybad=0; float fs[4]={0}; int bs[4]={0}; u32 ws[4]={0};
+      for(int k=0;k<ns;k++){ ws[k]=gr32(ip+20+4ull*k); bs[k]=vm_bad(ctx,ws[k],comps,n,&fs[k]); if(bs[k]==1) anybad=1; }
+      if(d==1 && t_vm_pre==0 && !anybad){ nlog++;
+        { static int nd; if(nd<3 && getenv("SWR_DBG_VM_RING")){ nd++; vr_dump(ctx,ip); } }
+        if(g_vt_state==0 && getenv("SWR_DBG_VM_TRACE")){ g_vt_ctx=ctx; g_vt_site=ip; g_vt_last=~0ull; g_vt_state=1; }
+        fprintf(stderr,"vm CALL-CREATE p%llu ctx=%llx ip=%llx method=%u nsrc=%d dst=%x d0=%g n=%u comps=%u |",(unsigned long long)g_ww_present,
+          (unsigned long long)ctx,(unsigned long long)ip,w3,ns,w1,f1,n,comps);
+        for(int k=0;k<ns;k++){ fprintf(stderr," s%d=%x:%g(%d)",k,ws[k],fs[k],bs[k]);
+          /* all in-count values of a bad-making source, to see the input that the function can't take */
+          u64 r=vm_rec(ctx,ws[k]); if(bs[k]==0 && vm_okp(r,ctx)){ u64 dd=gr64(r); u32 wd=gr32(r+12); u32 ne= wd>1? (n<wd? n:wd) : 1; if(ne>8) ne=8;
+            fprintf(stderr," ["); for(u32 i=0;i<ne*comps && i<12;i++){ float f; u32 v=gr32(dd+4ull*i); memcpy(&f,&v,4); fprintf(stderr,"%s%g",i?" ":"",f); } fprintf(stderr,"]"); } }
+        fprintf(stderr,"\n"); }
+      a=b=0; d=0; }
+    if(d==1 && t_vm_pre==0 && a!=1 && b!=1){ nlog++;
+      fprintf(stderr,"vm CREATE p%llu ctx=%llx ip=%llx op=%u hi=%u w=%x,%x,%x,%x n=%u comps=%u d0=%g a0=%g(%d) b0=%g(%d)\n",(unsigned long long)g_ww_present,
+        (unsigned long long)ctx,(unsigned long long)ip,op&0xffff,op>>16,w0,w1,w2,w3,n,comps,f1,f2,a,f3,b); } }
+  { u64 ip=gr64(ctx+64); t_vm_ctx=ctx; t_vm_ip=ip;
+    u32 w0=gr32(ip+4), w1=gr32(ip+8); u32 n=gr32(ctx+520); u64 r0=vm_rec(ctx,w0); u32 comps= vm_okp(r0,ctx)? gr32(r0+12) : 1; if(comps<1||comps>4) comps=1;
+    float f; t_vm_pre=vm_bad(ctx,w1,comps,n,&f); }
+}
+
 void swr_dbg_soa(CPU* c){
+  /* (starfox, experiment) SWR_FX_NANFIX=1: a vertex whose position (streams s0-s2) is inf/NaN gets position 0 and all its other
+     streams (s3-s9: normal, colour, UV, size) zeroed = an invisible, zero-size point, i.e. what culling the NaN primitive would
+     show. Tests whether the NaN particles (pow(negative dot, 30) in the effect script, NaN on the console as well) explain the
+     spikes / white-outs on their own, and whether only our GPU path draws them. Counted in "nanfix:" lines */
+  { static int fix=-1; if(fix<0) fix= getenv("SWR_FX_NANFIX")!=NULL;
+    if(fix && c->x[0]>=0x10000 && c->x[0]<(1ull<<40)){ extern u8* g_mem; u64 p[10]; memcpy(p,g_mem+c->x[0],80);
+      int cnt=(int)(u32)c->x[7]; if(cnt>4096) cnt=4096; static unsigned long long nfix; static u64 lastp;
+      int ok=1; for(int i=0;i<10;i++) if(p[i]<0x10000 || p[i]+4ull*(u64)cnt>=(1ull<<40)) ok=0;
+      if(ok) for(int k=0;k<cnt;k++){ int bad=0; for(int i=0;i<3;i++){ u32 v; memcpy(&v,g_mem+p[i]+4ull*k,4); if((v&0x7f800000u)==0x7f800000u) bad=1; }
+        if(!bad) continue; nfix++; for(int i=0;i<10;i++) memset(g_mem+p[i]+4ull*k,0,4); }
+      if(nfix && g_ww_present>=lastp+300){ lastp=g_ww_present; fprintf(stderr,"nanfix: %llu vertices zeroed by present %llu\n",nfix,(unsigned long long)g_ww_present); } } }
   static long long from=-1, len=0; static int n;
   if(from<0){ const char* e=getenv("SWR_DBG_SOA"); if(!e || sscanf(e,"%lld:%lld",&from,&len)!=2){ from=1ll<<60; len=0; } }
   if((long long)g_ww_present<from || (long long)g_ww_present>=from+len || n>=600) return;
@@ -653,7 +788,9 @@ void swr_dbg_soa(CPU* c){
 
 static int ww_catch(int sig, siginfo_t* si, void* pc, void* uc_){
   u8* f=(u8*)si->si_addr;
-  if(!g_ww_on || sig!=SIGSEGV || f<g_ww_lo || f>=g_ww_hi) return 0;
+  if(sig!=SIGSEGV || f<g_ww_lo || f>=g_ww_hi) return 0;
+  if(!g_ww_on){ static int late; if(late>=4096) return 0; late++;   /* a fault that raced the disarm: just retry the store */
+    mprotect((void*)((uintptr_t)f&~(uintptr_t)0xFFF),4096,PROT_READ|PROT_WRITE); return 1; }
   u8* pg=(u8*)((uintptr_t)f&~(uintptr_t)0xFFF);
   mprotect(pg,4096,PROT_READ|PROT_WRITE);
 #if defined(__x86_64__)
@@ -699,21 +836,24 @@ static void sighandler(int sig, siginfo_t* si, void* uc_){
 #endif
     if(ww_catch(sig,si,wpc,uc_)) return;
 #if defined(__x86_64__)
-    if(sig==SIGFPE && t_fpe_on){
-      static struct { void* pc; int n; } seen[512]; static int ns;
+    if(sig==SIGFPE && t_fpe_on && si->si_code!=FPE_INTDIV && si->si_code!=FPE_INTOVF){
+      static struct { void* pc; int n; } seen[4096]; static int ns;
       /* SWR_FPE_SKIP=<hex lo>-<hex hi>[,...]: module offsets not to log (known noisy code, still stepped over) */
       static unsigned long long skl[8], skh[8]; static int nsk=-1;
       if(nsk<0){ nsk=0; const char* e=getenv("SWR_FPE_SKIP"); while(e && *e && nsk<8){ unsigned long long a,b; int u=0; if(sscanf(e,"%llx-%llx%n",&a,&b,&u)<2||!u) break; skl[nsk]=a; skh[nsk]=b; nsk++; e+=u; if(*e==',') e++; else break; } }
       Dl_info di; unsigned long long off=0; const char* mn="?"; if(dladdr(wpc,&di) && di.dli_fname){ mn=strrchr(di.dli_fname,'/')? strrchr(di.dli_fname,'/')+1 : di.dli_fname; off=(unsigned long long)((u8*)wpc-(u8*)di.dli_fbase); }
       int skip=0; for(int q=0;q<nsk;q++) if(off>=skl[q] && off<skh[q]) skip=1;
+      if(!strstr(mn,"_code.so")) skip=1;
+      { static long long from=-1; if(from<0){ const char* e=getenv("SWR_FPE_FROM"); from= e? atoll(e) : 0; } if((long long)g_ww_present<from) skip=1; }
       int k=-1; if(!skip){ for(int i=0;i<ns;i++) if(seen[i].pc==wpc){ k=i; break; }
-      if(k<0 && ns<512){ k=ns++; seen[k].pc=wpc; seen[k].n=0; } }
-      if(k>=0 && seen[k].n++<2){
-        fprintf(stderr,"fpe: invalid op at %s+%llx code %d (present %llu) |",mn,off,si->si_code,(unsigned long long)g_ww_present);
+      if(k<0 && ns<4096){ k=ns++; seen[k].pc=wpc; seen[k].n=0; } }
+      { static int per=-1; if(per<0){ const char* e=getenv("SWR_FPE_PER_PC"); per= e? atoi(e) : 2; }   /* lines per pc */
+      if(k>=0 && seen[k].n++<per){
+        fprintf(stderr,"fpe: invalid op at %s+%llx code %d (present %llu) tid %ld |",mn,off,si->si_code,(unsigned long long)g_ww_present,(long)gettid());
         { ucontext_t* uu=(ucontext_t*)uc_; if(uu->uc_mcontext.fpregs){ fprintf(stderr," xmm0-7:"); for(int r=0;r<8;r++){ float fv; memcpy(&fv,&uu->uc_mcontext.fpregs->_xmm[r],4); fprintf(stderr," %g",fv); } fprintf(stderr," |"); } }
         extern int backtrace(void**,int); void* bt[16]; int nb=backtrace(bt,16);
         for(int q=2;q<nb;q++){ Dl_info d2; if(dladdr(bt[q],&d2) && d2.dli_fname && strstr(d2.dli_fname,"_code.so")) fprintf(stderr," %llx",(unsigned long long)((u8*)bt[q]-(u8*)d2.dli_fbase)); }
-        fprintf(stderr,"\n"); }
+        fprintf(stderr,"\n"); } }
       ucontext_t* u=(ucontext_t*)uc_;
       if(u->uc_mcontext.fpregs){ u->uc_mcontext.fpregs->mxcsr|=g_fpe_mask(); u->uc_mcontext.fpregs->mxcsr&=~0x3fu; }
       u->uc_mcontext.gregs[REG_EFL]|=0x100; t_fpe_step=1; return; }
@@ -761,7 +901,7 @@ void plat_install_crash_handler(void){
   struct sigaction sa; memset(&sa,0,sizeof sa); sa.sa_sigaction=sighandler; sa.sa_flags=SA_SIGINFO|SA_ONSTACK;
   static char altstack[65536]; stack_t ss; ss.ss_sp=altstack; ss.ss_size=sizeof altstack; ss.ss_flags=0; sigaltstack(&ss,NULL);
   sigaction(SIGSEGV,&sa,NULL); sigaction(SIGBUS,&sa,NULL); sigaction(SIGILL,&sa,NULL); sigaction(SIGFPE,&sa,NULL);
-  if(getenv("SWR_WATCH_WRITE") || getenv("SWR_WATCH_HOT") || getenv("SWR_WATCH_NANARM") || getenv("SWR_DBG_NAN_ARM") || getenv("SWR_FPE_TRAP")){ struct sigaction st; memset(&st,0,sizeof st); st.sa_sigaction=ww_trap; st.sa_flags=SA_SIGINFO; sigaction(SIGTRAP,&st,NULL); } }
+  if(getenv("SWR_WATCH_WRITE") || getenv("SWR_WATCH_HOT") || getenv("SWR_WATCH_NANARM") || getenv("SWR_DBG_NAN_ARM") || getenv("SWR_DBG_MUL_ARM") || getenv("SWR_FPE_TRAP")){ struct sigaction st; memset(&st,0,sizeof st); st.sa_sigaction=ww_trap; st.sa_flags=SA_SIGINFO; sigaction(SIGTRAP,&st,NULL); } }
 #endif
 #ifndef _WIN32
 void plat_prof_start(int boot){ (void)boot; }
