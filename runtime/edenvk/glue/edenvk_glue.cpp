@@ -7,6 +7,8 @@
    record the draws and dispatches for its Vulkan rasterizer. Guest memory is one block (g_mem + address), so a device
    address here is the guest CPU address. */
 #include <chrono>
+#include <filesystem>
+#include "common/fs/path_util.h"
 #include <cmath>
 #include <cstring>
 #include <algorithm>
@@ -232,6 +234,32 @@ int edenvk_start(int type, void* display, void* surface, u32 w, u32 h) {
         g->gpu->InitAddressSpace(*g->gmmu);
         g_edenvk_on = 1;
         logf_(1, "vulkan: Eden renderer started (%ux%u)\n", w, h);
+        // (starfox) Eden's pipeline disk cache (SWR_EVK_DISK_CACHE=0 = off): every graphics/compute pipeline the game makes is
+        // saved with its shader environment to ~/.local/share/eden/shader/<title id>/vulkan.bin, and the next start rebuilds
+        // them all on worker threads here, before the game runs. Without it each new scene translated and built its pipelines
+        // on the GPU thread: ~25% of the 165-200 ms stalls at Star Fox's camera cuts (VM 102, perf 11-20).
+        // OFF by default (SWR_EVK_DISK_CACHE=1 = on): reloading Star Fox's saved environments decodes garbage ("Invalid insn
+        // 0xffff...", then Shader::LogicError out of bounds) - the saved code range doesn't match how Switch 2 programs are
+        // addressed (program_region 0). Saving works; loading needs that fixed first
+        if (const char* e = getenv("SWR_EVK_DISK_CACHE"); e && e[0] == '1') {
+            extern u64 g_title_id;
+            Settings::values.use_disk_shader_cache.SetValue(true);
+            {   // in the game's folder, next to its own shader_cache (Eden's CreateDir isn't recursive: ~/.cache/eden didn't exist)
+                extern char g_exedir[];
+                const std::filesystem::path dir = std::filesystem::path(g_exedir) / "shader_cache" / "eden";
+                std::error_code ec; std::filesystem::create_directories(dir, ec);
+                Common::FS::SetEdenPath(Common::FS::EdenPath::ShaderDir, dir);
+            }
+            logf_(1, "vulkan: pipeline disk cache for title %016llx in %s\n", (unsigned long long)g_title_id,
+                  Common::FS::PathToUTF8String(Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir)).c_str());
+            const auto t0 = std::chrono::steady_clock::now();
+            g->gpu->Renderer().ReadRasterizer()->LoadDiskResources(g_title_id, std::stop_token{},
+                [](VideoCore::LoadCallbackStage st, std::size_t v, std::size_t tot) {
+                    static int last = -1; const int d = tot ? static_cast<int>(10 * v / tot) : 0;
+                    if (d != last) { last = d; logf_(1, "vulkan: pipeline disk cache: stage %d, %zu of %zu\n", static_cast<int>(st), v, tot); }
+                });
+            logf_(1, "vulkan: pipeline disk cache ready in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
         {   // SWR_EVK_TRACE with 0 in its list: trace from the start until the first present (boot computes, LUT bakes)
             const char* e = getenv("SWR_EVK_TRACE");
             if (e && (!strncmp(e, "0", 1) && (e[1] == 0 || e[1] == ','))) { swr_trace_on = 1; std::fprintf(stderr, "T === trace from the start to the first present\n"); }
