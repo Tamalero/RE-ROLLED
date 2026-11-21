@@ -818,7 +818,7 @@ bool TextureCache<P>::SwrBlitByAddress(GPUVAddr src_addr, GPUVAddr dst_addr) {
         Framebuffer* const dst_framebuffer = &slot_framebuffers[dst_fb];
         // (starfox) SWR_EVK_UPSCALER=fsr (default) | bilinear: AMD FSR 1 (EASU + RCAS) for the game's upscale, any GPU
         // SWR_EVK_UPSCALER=alt: FSR and bilinear on alternate frames (side-by-side comparisons of nearly identical frames)
-        static const int mode = [] { const char* e = std::getenv("SWR_EVK_UPSCALER"); const std::string_view v = e ? e : "fsr";
+        static const int mode = [] { const char* e = std::getenv("SWR_EVK_UPSCALER"); const std::string_view v = e ? e : "fsr";   // (only reached when the glue's stand-in is on)
                                      return v == "bilinear" ? 0 : v == "alt" ? 2 : 1; }();
         // (alt: by the runtime's present count - the stand-in runs for both of the game's outputs a frame, and frame_tick ticks twice)
         const bool fsr = mode == 1 || (mode == 2 && ((swr_present_count >> 1) & 1));   // (cutscene frames are presented twice)

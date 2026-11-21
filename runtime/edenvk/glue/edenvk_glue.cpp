@@ -505,7 +505,13 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
         // Each address that has an image gets the copy
         static int off = -1; static u64 srcva; static std::vector<u64> dstvas;
         if (off < 0) {
-            off = getenv("SWR_NO_DLSS_STANDIN") != nullptr;
+            // (starfox 11-21) the game's own upscale pass now runs correctly in Eden (handheld: clean, no bars), and the
+            // stand-in's copy left horizontal black bars (the tester) - so it is off unless asked for:
+            // SWR_EVK_UPSCALER=native (default) | fsr | bilinear | alt (texture_cache.h). Docked mode's native temporal
+            // network is still broken (vertical stripes) either way
+            const char* up = getenv("SWR_EVK_UPSCALER");
+            off = getenv("SWR_NO_DLSS_STANDIN") != nullptr || !up || !strcmp(up, "native");
+            logf_(1, "vulkan: upscale: %s\n", off ? "the game's own pass" : up);
             const char* e = getenv("SWR_DLSS_SRC"); srcva = e ? strtoull(e, nullptr, 16) : 0x81311d2000ull;
             e = getenv("SWR_DLSS_DST"); const char* p = e ? e : "81226f1000,81118f1000";
             while (*p) { char* q; const u64 v = strtoull(p, &q, 16); if (q == p) break; dstvas.push_back(v); p = q; if (*p == ',') ++p; }
