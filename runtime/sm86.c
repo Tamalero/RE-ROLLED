@@ -150,6 +150,107 @@ static int mb(Lw* L, Op* o, int fl, u64* bits, u32 scratch){
 
 /* ---- one instruction */
 static void lower1(Lw* L, const W128* w, u32 i, u32 n);
+
+/* (starfox 11-21) tensor-core ops, lowered to plain warp code: HMMA.16816/.1688.F16, LDSM.16.(M|MT)88, MOVM.16.MT88 and
+   HMNMX2 (register form). Star Fox's handheld upscaler (Nintendo's NDSR network, 240 HMMA) needs all four; untranslated,
+   its matrix math was missing and blinking black/white dashes showed through on a 60-pixel grid (the tester 11-21).
+   Same approach as Lichii's lower_to_maxwell.h (GPL-3.0, Eden-based; MOVM/LDSM/HMNMX2 follow it), HMMA rewritten with
+   4 shuffles per k pair (f32 accumulators, one rounding to f16 at the end). Scratch registers R239..R254 only.
+   Maxwell forms used: S2R 0xf0c8, LOP32I.AND 0x0400, SHL/SHR imm 0x3848/0x3828, IADD 0x5c10, IADD32I 0x1c00,
+   SHR 0x5c28, SHFL.IDX 0xef10, F2F 0x5ca8, FFMA 0x5980, ISCADD 0x5c18, LDS 0xef48, FMNMX 0x5c60, MOV32I 0x0100.
+   SWR_SM86_TENSOR=0: left untranslated as before */
+#define MX(op,d,a,b) ((u64)(op)<<48|(u64)(d)|(u64)(a)<<8|(u64)(b)<<20)
+static void t_shfl(Lw* L, u32 d, u32 src, u32 lane){ put(L,MX(0xef10,d,src,lane)|1ull<<29|31ull<<34|7ull<<48); }
+static void t_h2f(Lw* L, u32 d, u32 src, int high, int neg, int abs){   /* F2F.F32.F16 */
+  put(L,MX(0x5ca8,d,0,src)|2ull<<8|1ull<<10|(u64)high<<41|(u64)neg<<45|(u64)abs<<49); }
+static void t_f2h(Lw* L, u32 r){ put(L,MX(0x5ca8,r,0,r)|1ull<<8|2ull<<10); }                     /* F2F.F16.F32 (RN) */
+static void t_pack(Lw* L, u32 d, u32 hi, u32 lo){ put(L,MX(0x5c18,d,hi,lo)|16ull<<39); }          /* d = hi<<16 + lo */
+static int lower_tensor(Lw* L, const W128* w, u32 i, u32 op12, u32 d){
+  static int on=-1; if(on<0){ const char* e=getenv("SWR_SM86_TENSOR"); on= !e || strcmp(e,"0"); }
+  if(!on) return 0;
+  const u32 w2=(u32)(w->hi&0xFFFFFFFF), w3=(u32)(w->hi>>32);
+  switch(op12){
+  case 0x23c: { /* HMMA.16816.F16 / HMMA.1688.F16 Rd, Ra, Rb, Rc. Lane t = 4g + q holds A rows g / g+8 (k pairs q, q+4),
+                   B column g (k pairs q, q+4), C/D rows g / g+8, columns 2q, 2q+1 */
+    const u32 a=F(w,24,8), b=F(w,32,8), c=F(w,64,8), mode=w2&~0xFFu, depth= mode==0? 8u : 16u;
+    if((mode!=0 && mode!=0x800) || F(w,40,24) || (w3&0xc00001ffu) || d%2 || a%(depth/4) || b%(depth/8) || (c!=RZ && c%2) || d+2>TA || a+depth/4>TA || b+depth/8>TA || (c!=RZ && c+2>TA)) return 0;
+    gr(L,d+1); gr(L,a+depth/4-1); gr(L,b+depth/8-1); if(c!=RZ) gr(L,c+1);
+    enum { LANE=239, AB=240, BB=241, ACC=242, SA0=246, SB0=248, IX=250, H=251 };
+    put(L,MX(0xf0c8,LANE,0,0));                                    /* S2R laneid */
+    put(L,MX(0x0400,AB,LANE,~3u&0xFFFFFFFFu));                     /* 4g */
+    put(L,MX(0x0400,BB,LANE,3)); put(L,MX(0x3848,BB,BB,3));       /* 8q: lane of column 2q is 4*(2q) */
+    for(u32 r=0;r<2;r++) for(u32 k=0;k<2;k++){
+      if(c==RZ) put(L,0x0100000000000000ull|(u64)(ACC+r*2+k)|15ull<<12);   /* MOV32I 0 */
+      else t_h2f(L,ACC+r*2+k,c+r,(int)k,0,0); }
+    for(u32 p=0;p<depth/2;p++){
+      const u32 q=p&3, ah= p>=4? 2u : 0u, br= b+p/4;
+      put(L,MX(0x1c00,IX,AB,q)); t_shfl(L,SA0,a+ah,IX); t_shfl(L,SA0+1,a+ah+1,IX);
+      put(L,MX(0x1c00,IX,BB,q)); t_shfl(L,SB0,br,IX);
+      put(L,MX(0x1c00,IX,BB,q+4)); t_shfl(L,SB0+1,br,IX);
+      for(u32 h=0;h<2;h++){
+        t_h2f(L,H,SA0,(int)h,0,0); t_h2f(L,H+1,SA0+1,(int)h,0,0); t_h2f(L,H+2,SB0,(int)h,0,0); t_h2f(L,H+3,SB0+1,(int)h,0,0);
+        for(u32 r=0;r<2;r++) for(u32 k=0;k<2;k++){ const u32 acc=ACC+r*2+k; put(L,MX(0x5980,acc,H+r,H+2+k)|(u64)acc<<39); } } }
+    for(u32 k=0;k<4;k++) t_f2h(L,ACC+k);
+    for(u32 r=0;r<2;r++) t_pack(L,d+r,ACC+r*2+1,ACC+r*2);
+    return 1; }
+  case 0x23a: { /* MOVM.16.MT88 Rd, Rs: transpose the warp's 8x8 16-bit matrix (lane t: row t/4, columns 2(t%4), +1) */
+    const u32 s=F(w,24,8);
+    if(F(w,32,32) || w2 || s>=TA || d>=TA) return 0;
+    gr(L,s);
+    put(L,MX(0xf0c8,246,0,0));
+    put(L,MX(0x0400,249,246,3)); put(L,MX(0x3848,249,249,3));     /* 8(t%4) */
+    put(L,MX(0x3828,247,246,3));                                   /* t/8 */
+    put(L,MX(0x5c10,249,249,247));
+    t_shfl(L,247,s,249);
+    put(L,MX(0x1c00,249,249,4));
+    t_shfl(L,248,s,249);
+    put(L,MX(0x3828,249,246,2)); put(L,MX(0x0400,249,249,1)); put(L,MX(0x3848,249,249,4));   /* 16 * ((t/4)%2) */
+    put(L,MX(0x5c28,247,247,249)); put(L,MX(0x0400,247,247,0xffff));
+    put(L,MX(0x5c28,248,248,249));
+    t_pack(L,d,248,247);
+    return 1; }
+  case 0x83b: { /* LDSM.16.M88.{1,2,4} / .MT88 Rd, [Ra + imm]: lanes 8m..8m+7 give the row addresses of matrix m */
+    const u32 cnt=1u<<F(w,72,2), tr=F(w,78,1); u32 ad=F(w,24,8); const u32 off=F(w,40,24);
+    if(F(w,72,2)==3 || (w2&~0x08004300u) || F(w,91,1) || F(w,32,8) || d%cnt || d+cnt>TA) return 0;
+    gr(L,d+cnt-1); if(ad!=RZ) gr(L,ad);
+    if(ad!=RZ && ad>=d && ad<d+cnt){ put(L,MX(0x5c10,254,ad,RZ)); ad=254; }
+    if(tr){ /* lane t gets stored rows 2(t%4), 2(t%4)+1 at column t/4 */
+      put(L,MX(0xf0c8,246,0,0));
+      put(L,MX(0x0400,247,246,3)); put(L,MX(0x3848,247,247,1));   /* 2(t%4) */
+      put(L,MX(0x3828,248,246,2)); put(L,MX(0x3848,248,248,1));   /* byte 2(t/4) */
+      for(u32 m=0;m<cnt;m++){
+        for(u32 h=0;h<2;h++){
+          put(L,MX(0x1c00,249,247,m*8+h));
+          t_shfl(L,250,ad,249);
+          put(L,MX(0x5c10,250,250,248));
+          put(L,MX(0xef48,251+h,250,0)|(u64)off<<20|2ull<<48); }   /* LDS.U16 */
+        t_pack(L,d+m,252,251); }
+      return 1; }
+    put(L,MX(0xf0c8,250,0,0));
+    put(L,MX(0x3828,251,250,2));                                   /* row t/4 */
+    put(L,MX(0x0400,250,250,3)); put(L,MX(0x3848,250,250,2));     /* column byte 4(t%4) */
+    for(u32 m=0;m<cnt;m++){
+      u32 lane=251; if(m){ put(L,MX(0x1c00,252,251,m*8)); lane=252; }
+      t_shfl(L,253,ad,lane);
+      put(L,MX(0x5c10,253,253,250));
+      put(L,MX(0xef48,d+m,253,0)|(u64)off<<20|4ull<<48); }         /* LDS.32 */
+    return 1; }
+  case 0x240: { /* HMNMX2 Rd, Ra, Rb, Pp (register form): per-half min/max through f32 */
+    if(F(w,9,3)!=1 || F(w,76,11) || F(w,91,1)) return 0;
+    const u32 ra=F(w,24,8), rb=F(w,32,8), sa=F(w,74,2), sb=F(w,60,2);
+    if(sa==1 || sb==1) return 0;
+    gr(L,ra); gr(L,rb);
+    for(u32 l=0;l<2;l++){
+      t_h2f(L,249,ra, sa==3 || (sa==0 && l==1), (int)F(w,72,1),(int)F(w,73,1));
+      t_h2f(L,250,rb, sb==3 || (sb==0 && l==1), (int)F(w,63,1),(int)F(w,62,1));
+      put(L,MX(0x5c60,251+l,249,250)|(u64)F(w,87,3)<<39|(u64)F(w,90,1)<<42);
+      t_f2h(L,251+l); }
+    t_pack(L,d,252,251);
+    return 1; }
+  }
+  return 0; }
+#undef MX
+
 static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
   u32 op12=F(w,0,12), op9=op12&0x1FF, form=F(w,9,3);
   u32 pg=F(w,12,3), pn=F(w,15,1);
@@ -370,6 +471,7 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
     default: break; }
   }
   /* ------------------------------------------------ everything else (12 bit opcodes) */
+  if((op12==0x23c || op12==0x23a || op12==0x83b || op12==0x240) && lower_tensor(L,w,i,op12,d)) return;
   switch(op12){
   case 0x919: case 0x9c3: put(L,P("1111000011001---")|FLD(F(w,72,8),20)|d); return;               /* S2R, S2UR */
   case 0x805: put(L,P("0101000011001---")|FLD(F(w,72,8),20)|d); return;                         /* CS2R */

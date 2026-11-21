@@ -593,6 +593,11 @@ void FileEnvironment::Deserialize(std::ifstream& file) {
         if (nmeta) file.read(reinterpret_cast<char*>(meta.data()), nmeta * sizeof(u32));
         if (bsize && bsize <= code.size() * sizeof(u64)) {
             swr_blob_ptr = SwrBlobImport(reinterpret_cast<const u8*>(code.data()), bsize, meta);
+            for (size_t i = 0; i < bsize / sizeof(u64); ++i) {   // sm86.c's untranslated marker: 0xFFFF << 48 | op << 32 | index
+                const u64 w = code[i];
+                const u32 op = static_cast<u32>(w >> 32) & 0xFFFF;
+                if ((w >> 48) == 0xFFFF && (op == 0x23c || op == 0x23a || op == 0x83b || op == 0x240)) { swr_stale = true; break; }
+            }
         }
     }
     is_proprietary_driver = texture_bound == 2;

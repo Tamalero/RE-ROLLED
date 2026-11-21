@@ -210,9 +210,13 @@ public:
 
     /// SwitchRecomp: a loaded lowered Switch 2 program, registered with the glue (edenvk_glue.cpp SwrBlobImport)
     [[nodiscard]] const unsigned char* SwrBlob() const override { return swr_blob_ptr; }
+    /// SwitchRecomp (starfox 11-21): the saved program still has tensor ops sm86.c now lowers (HMMA, LDSM, MOVM, HMNMX2)
+    /// marked untranslated: the loader skips it, so the program is lowered again when the game uses it
+    [[nodiscard]] bool SwrStale() const { return swr_stale; }
 
 private:
     const unsigned char* swr_blob_ptr{};
+    bool swr_stale{};
     std::vector<u64> code;
     ::Common::unordered_map<u32, Shader::TextureType> texture_types;
     ::Common::unordered_map<u32, Shader::TexturePixelFormat> texture_pixel_formats;
