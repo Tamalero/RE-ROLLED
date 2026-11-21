@@ -495,6 +495,19 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
                                                               (unsigned long long)im[0], (unsigned long long)im[1], (unsigned long long)im[2], (unsigned long long)(im[3] & 0xFFFF));
         std::fprintf(stderr, "\n");
     }
+    {   // (starfox) SWR_EVK_QMD_LOG=1: each compute program's launch sizes once (grid, block, shared/local memory)
+        static const bool ql = getenv("SWR_EVK_QMD_LOG") != nullptr;
+        static std::unordered_map<u64, int> seen;
+        const u64 prog = code_base + qmd2[8];
+        if (ql && seen.emplace(prog, 1).second) {
+            const auto& ld = kc.launch_description;
+            logf_(0, "edenvk: qmd %llx grid %ux%ux%u block %ux%ux%u shared %u (qmd2[17] %08x) local +%u -%u crs %u barriers %u\n",
+                  (unsigned long long)prog, (unsigned)ld.grid_dim_x.Value(), (unsigned)ld.grid_dim_y.Value(), (unsigned)ld.grid_dim_z.Value(),
+                  (unsigned)ld.block_dim_x.Value(), (unsigned)ld.block_dim_y.Value(), (unsigned)ld.block_dim_z.Value(),
+                  (unsigned)ld.shared_alloc.Value(), qmd2[17], (unsigned)ld.local_pos_alloc.Value(), (unsigned)ld.local_neg_alloc.Value(),
+                  (unsigned)ld.local_crs_alloc.Value(), (unsigned)ld.barrier_alloc.Value());
+        }
+    }
     {   // (starfox) DLSS stand-in, as on the OpenGL path: Star Fox's DLSS compute runs on tensor cores (HMMA, LDSM...)
         // that Eden can't translate, so its 1920x1080 output stayed black and so did everything presented from it.
         // After that dispatch, blit the frame it reads (SWR_DLSS_SRC, default 81311d2000, 1600x900) over its output

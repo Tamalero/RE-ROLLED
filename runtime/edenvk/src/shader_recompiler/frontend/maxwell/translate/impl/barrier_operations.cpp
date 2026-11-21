@@ -25,6 +25,10 @@ void TranslatorVisitor::MEMBAR(u64 inst) {
         BitField<8, 2, LocalScope> scope;
     } const membar{inst};
 
+    if (((inst >> 20) & 0xFF) == 0x5A) {   // SwitchRecomp: sm86.c's subgroup hand-off marker (MEMBAR with 0x5A at bit 20)
+        ir.SwrSubgroupBarrier();
+        return;
+    }
     if (membar.scope == LocalScope::CTA) {
         ir.WorkgroupMemoryBarrier();
     } else {

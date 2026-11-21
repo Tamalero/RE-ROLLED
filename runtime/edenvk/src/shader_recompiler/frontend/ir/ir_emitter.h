@@ -157,6 +157,7 @@ public:
 
     void Barrier();
     void WorkgroupMemoryBarrier();
+    void SwrSubgroupBarrier();
     void DeviceMemoryBarrier();
 
     template <typename Dest, typename Source>

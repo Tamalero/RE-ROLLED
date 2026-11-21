@@ -23,6 +23,7 @@ OPCODE(EndPrimitive,                                        Void,           U32,
 // Barriers
 OPCODE(Barrier,                                             Void,                                                                                           )
 OPCODE(WorkgroupMemoryBarrier,                              Void,                                                                                           )
+OPCODE(SwrSubgroupBarrier,                                  Void,                                                                                           )
 OPCODE(DeviceMemoryBarrier,                                 Void,                                                                                           )
 
 // Context getters/setters

@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <array>
 #include <vector>
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -95,6 +96,10 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
         }
         if (uses_descriptor_buffer) {
             flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+        }
+        {   // SwitchRecomp (test) SWR_EVK_NOOPT=1: compute pipelines built without driver optimization
+            static const bool noopt = [] { const char* e = std::getenv("SWR_EVK_NOOPT"); return e && *e == '1'; }();
+            if (noopt) flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
         }
         const VkComputePipelineCreateInfo compute_ci{
             .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,

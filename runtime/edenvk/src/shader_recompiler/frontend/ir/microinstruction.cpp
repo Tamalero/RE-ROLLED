@@ -76,6 +76,7 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::DemoteToHelperInvocation:
     case Opcode::Barrier:
     case Opcode::WorkgroupMemoryBarrier:
+    case Opcode::SwrSubgroupBarrier:
     case Opcode::DeviceMemoryBarrier:
     case Opcode::EmitVertex:
     case Opcode::EndPrimitive:

@@ -1,3 +1,4 @@
+#include <cstdlib>
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -381,6 +382,12 @@ void SetupDenormControl(const Profile& profile, const IR::Program& program, Emit
 void SetupSignedNanCapabilities(const Profile& profile, const IR::Program& program,
                                 EmitContext& ctx, Id main_func) {
     if (profile.has_broken_fp16_float_controls && program.info.uses_fp16) {
+        // SwitchRecomp (starfox, test) SWR_EVK_NV_NANPRESERVE=1: keep the fp32 mode on NVIDIA for fp16 shaders too
+        static const bool keep32 = [] { const char* e = std::getenv("SWR_EVK_NV_NANPRESERVE"); return e && *e == '1'; }();
+        if (keep32 && profile.support_fp32_signed_zero_nan_preserve) {
+            ctx.AddCapability(spv::Capability::SignedZeroInfNanPreserve);
+            ctx.AddExecutionMode(main_func, spv::ExecutionMode::SignedZeroInfNanPreserve, 32U);
+        }
         return;
     }
     if (program.info.uses_fp16 && profile.support_fp16_signed_zero_nan_preserve) {

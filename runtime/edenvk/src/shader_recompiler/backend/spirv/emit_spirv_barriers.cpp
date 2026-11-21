@@ -25,6 +25,14 @@ void EmitBarrier(EmitContext& ctx) {
                          ctx.Const(static_cast<u32>(memory_semantics)));
 }
 
+// SwitchRecomp (starfox 11-21): the warp-synchronous shared memory hand-off of Ampere code (STS by some lanes, LDS by
+// others, no BAR) is a data race in Vulkan; NVIDIA's driver reordered it (dashes in Star Fox's upscaler). sm86.c marks
+// those spots; this makes the subgroup finish its shared stores before any lane reads
+void EmitSwrSubgroupBarrier(EmitContext& ctx) {
+    ctx.OpControlBarrier(ctx.Const(static_cast<u32>(spv::Scope::Subgroup)), ctx.Const(static_cast<u32>(spv::Scope::Workgroup)),
+                         ctx.Const(static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease | spv::MemorySemanticsMask::WorkgroupMemory)));
+}
+
 void EmitWorkgroupMemoryBarrier(EmitContext& ctx) {
     MemoryBarrier(ctx, spv::Scope::Workgroup);
 }

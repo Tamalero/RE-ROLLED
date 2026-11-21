@@ -99,6 +99,17 @@ static void mov32i(Lw* L, u32 d, u32 v){ put(L,P("000000010000----")|FLD(0xF,12)
    TLD, TLD4 and TXD (bound and bindless). It was left 0 = P0: Eden then wrote "not resident" into P0 after EVERY fetch,
    clobbering whatever the shader kept in P0 (loop and branch conditions) — and it made every fetch look like a sparse
    residency check (the 11-16 "Star Fox samples sparse textures" finding was this). SWR_SM86_SPARSE_P0=1 = the old P0 */
+/* (starfox 11-21) warp-synchronous shared memory: Ampere code hands data between the lanes of a warp through shared memory
+   with no BAR in between (Star Fox's upscaler: STS of the network result, then LDS.U16 by other lanes). In Vulkan that is a
+   data race and NVIDIA's driver broke it (white/black dashes at fixed spots of every tile). g_ws: insert a subgroup barrier
+   marker (MEMBAR with 0x5A at bit 20, Eden: SwrSubgroupBarrier) where a shared load follows a shared store, or a store
+   follows a load, with no BAR since. Only in programs with tensor ops (they are warp-synchronous by nature);
+   (debug, 11-21: did NOT fix the 4090 dashes) SWR_SM86_WSYNC=1 tensor programs, =2 every compute program; default off */
+static int g_ws, g_ws_st, g_ws_ld, g_tens;   /* g_tens: the program has tensor ops */
+static void ws_mark(Lw* L){ u64 gd=L->guard; L->guard=FLD(7,16);
+  static int bar=-1; if(bar<0) bar= getenv("SWR_SM86_WSYNC_BAR")!=NULL;   /* (test) a full BAR.SYNC instead */
+  if(bar) put(L,P("1111000010101---")|FLD(7,39)|FLD(1,43)|FLD(1,44)); else put(L,P("1110111110011---")|FLD(0x5A,20));
+  L->guard=gd; g_ws_st=g_ws_ld=0; }
 static u32 g_shash; static int g_patch_old; static u32 g_cur_i, g_cur_end, g_trace_h;   /* FNV-1a of the first 512 code bytes after the header: picks shaders for SWR_SM86_SPARSE_SEL */
 /* (starfox) Maxwell's bindless TEX (TEX_b, 0xdea) keeps AOFFI at 36 and the LOD mode at 37-39; 54-63 are its opcode. They
    were put at the bound TEX's 54/55-57, so TEX_b.LB/LL decoded as TLD4S (a one-channel gather) and AOFFI as TLD4_b, and
@@ -169,6 +180,11 @@ static int lower_tensor(Lw* L, const W128* w, u32 i, u32 op12, u32 d){
   static int on=-1; if(on<0){ const char* e=getenv("SWR_SM86_TENSOR"); on= !e || strcmp(e,"0"); }
   if(!on) return 0;
   const u32 w2=(u32)(w->hi&0xFFFFFFFF), w3=(u32)(w->hi>>32);
+  /* the warp must be whole before the shuffles: after a predicated (= if-block) instruction NVIDIA's independent thread
+     scheduling doesn't promise reconvergence, and SHFL then read stale lanes (Star Fox's upscaler: dashes at fixed spots of
+     every tile, 4090 only). A subgroup barrier (= __syncwarp) first. (debug, 11-21: did NOT fix them) SWR_SM86_TSYNC=1 = on, default off */
+  { static int ts=-1; if(ts<0){ const char* e=getenv("SWR_SM86_TSYNC"); ts= e && strcmp(e,"0"); }
+    if(ts && op12!=0x240){ u64 gd=L->guard; L->guard=FLD(7,16); put(L,P("1110111110011---")|FLD(0x5A,20)); L->guard=gd; } }
   switch(op12){
   case 0x23c: { /* HMMA.16816.F16 / HMMA.1688.F16 Rd, Ra, Rb, Rc. Lane t = 4g + q holds A rows g / g+8 (k pairs q, q+4),
                    B column g (k pairs q, q+4), C/D rows g / g+8, columns 2q, 2q+1 */
@@ -189,7 +205,15 @@ static int lower_tensor(Lw* L, const W128* w, u32 i, u32 op12, u32 d){
       put(L,MX(0x1c00,IX,BB,q+4)); t_shfl(L,SB0+1,br,IX);
       for(u32 h=0;h<2;h++){
         t_h2f(L,H,SA0,(int)h,0,0); t_h2f(L,H+1,SA0+1,(int)h,0,0); t_h2f(L,H+2,SB0,(int)h,0,0); t_h2f(L,H+3,SB0+1,(int)h,0,0);
-        for(u32 r=0;r<2;r++) for(u32 k=0;k<2;k++){ const u32 acc=ACC+r*2+k; put(L,MX(0x5980,acc,H+r,H+2+k)|(u64)acc<<39); } } }
+        for(u32 r=0;r<2;r++) for(u32 k=0;k<2;k++){ const u32 acc=ACC+r*2+k; put(L,MX(0x5980,acc,H+r,H+2+k)|(u64)acc<<39); } }
+      { /* (debug) SWR_SM86_HMMA_F16ACC=1: round the sums to f16 after every k pair */
+        static int fa=-1; if(fa<0) fa= getenv("SWR_SM86_HMMA_F16ACC")!=NULL;
+        if(fa) for(u32 k=0;k<4;k++){ t_f2h(L,ACC+k); t_h2f(L,ACC+k,ACC+k,0,0,0); } } }
+    { /* (debug) SWR_SM86_HMMA_CLAMP=1: clamp the results to +-65504 (f16 max) before rounding */
+      static int cl=-1; if(cl<0) cl= getenv("SWR_SM86_HMMA_CLAMP")!=NULL;
+      if(cl){ put(L,0x0100000000000000ull|(u64)IX|15ull<<12|(u64)0x477fe000u<<20);    /* 65504.0f */
+        put(L,0x0100000000000000ull|(u64)H|15ull<<12|(u64)0xc77fe000u<<20);
+        for(u32 k=0;k<4;k++){ put(L,MX(0x5c60,ACC+k,ACC+k,IX)|7ull<<39); put(L,MX(0x5c60,ACC+k,ACC+k,H)|7ull<<39|1ull<<42); } } }
     for(u32 k=0;k<4;k++) t_f2h(L,ACC+k);
     for(u32 r=0;r<2;r++) t_pack(L,d+r,ACC+r*2+1,ACC+r*2);
     return 1; }
@@ -210,6 +234,7 @@ static int lower_tensor(Lw* L, const W128* w, u32 i, u32 op12, u32 d){
     t_pack(L,d,248,247);
     return 1; }
   case 0x83b: { /* LDSM.16.M88.{1,2,4} / .MT88 Rd, [Ra + imm]: lanes 8m..8m+7 give the row addresses of matrix m */
+    if(g_ws){ if(g_ws_st) ws_mark(L); g_ws_ld=1; }
     const u32 cnt=1u<<F(w,72,2), tr=F(w,78,1); u32 ad=F(w,24,8); const u32 off=F(w,40,24);
     if(F(w,72,2)==3 || (w2&~0x08004300u) || F(w,91,1) || F(w,32,8) || d%cnt || d+cnt>TA) return 0;
     gr(L,d+cnt-1); if(ad!=RZ) gr(L,ad);
@@ -471,7 +496,11 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
     default: break; }
   }
   /* ------------------------------------------------ everything else (12 bit opcodes) */
+  { /* (debug) SWR_SM86_ZERO_AT=<hex byte offset>[,...]: in programs with tensor ops, that instruction writes 0 to Rd instead */
+    static int nz=-1; static u32 zo[8]; if(nz<0){ nz=0; const char* e=getenv("SWR_SM86_ZERO_AT"); while(e && *e && nz<8){ char* q; zo[nz++]=(u32)strtoul(e,&q,16); e= *q==','? q+1 : q; if(q==e && *q!=',') break; } }
+    if(g_tens) for(int k=0;k<nz;k++) if(zo[k]==i*16){ movr(L,d,RZ); if(op12==0x23c) movr(L,d+1,RZ); return; } }
   if((op12==0x23c || op12==0x23a || op12==0x83b || op12==0x240) && lower_tensor(L,w,i,op12,d)) return;
+
   switch(op12){
   case 0x919: case 0x9c3: put(L,P("1111000011001---")|FLD(F(w,72,8),20)|d); return;               /* S2R, S2UR */
   case 0x805: put(L,P("0101000011001---")|FLD(F(w,72,8),20)|d); return;                         /* CS2R */
@@ -563,6 +592,7 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
                    the tex result registers, STS from them). a disabled copy (predicate at 87-89, negated by 90) stores
                    zeros */
     /* (starfox) the copy goes through R244-247: 4-aligned, Eden refuses a .128 on TO = R247 (Unaligned data registers) */
+    if(g_ws){ if(g_ws_ld) ws_mark(L); g_ws_st=1; }
     const u32 LQ=244u; u32 sh=gr(L,d), gl=gr(L,F(w,24,8)); i32 goff=(i32)(F(w,32,12)<<20)>>20, soff=((i32)(F(w,48,16)<<16))>>12;
     /* two encodings: the promoted copy (negate in bit 90) and the one with a cache descriptor in a uniform register
        pair (bits 64-69, negate in bit 70; the descriptor is only a cache policy) */
@@ -717,11 +747,13 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
   case 0x95c:   /* BPT.TRAP after an assert check: the guard that leads here never holds in a working program */
   case 0x942: case 0x918: case 0x91a: case 0x992: case 0x9ab: case 0x98f: case 0x946: case 0x355: case 0x356: case 0x95d:
     put(L,P("0101000010110---")); return;                                                       /* BREAK, NOP, DEPBAR, MEMBAR, ERRBAR, CCTL, YIELD, BMOV, NANOSLEEP */
-  case 0xb1d: put(L,P("1111000010101---")|FLD(7,39)|FLD(1,43)|FLD(1,44)); return;              /* BAR.SYNC 0: mode Sync (bit 39) with
+  case 0xb1d: g_ws_st=g_ws_ld=0; put(L,P("1111000010101---")|FLD(7,39)|FLD(1,43)|FLD(1,44)); return;              /* BAR.SYNC 0: mode Sync (bit 39) with
                      predicate PT (39-41) and immediate operands A = B = 0 (43, 44). Bare, Eden refused it ("Invalid encoding") */
   case 0x381: case 0x386: case 0x383: case 0x384: case 0x387: case 0x388:   /* the same without a uniform register in the address */
   case 0x981: case 0x984: case 0x983: case 0x986: case 0x988: case 0x987: { /* LDG LDS LDL STG STS STL */
     int nou= op12<0x900; op12=(op12&0xFF)|0x900;
+    if(g_ws && op12==0x984){ if(g_ws_st) ws_mark(L); g_ws_ld=1; }
+    if(g_ws && op12==0x988){ if(g_ws_ld) ws_mark(L); g_ws_st=1; }
     int st= op12==0x986||op12==0x988||op12==0x987; u32 addr=gr(L,F(w,24,8)); i32 off=(i32)(F(w,40,24)<<8)>>8; u32 sz=F(w,73,3);
     u32 ua= nou? 63 : st? F(w,64,6) : F(w,32,6); u32 data= st? gr(L,F(w,32,8)) : d;
     /* shared addresses can count vectors instead of bytes (.X4 .X8 .X16, bits 78-79): MKW's cube reduction does
@@ -889,6 +921,10 @@ u8* sm86_lower(const u8* code, u32 max_bytes, int has_sph, u32* out_len, u32* al
     if(end && i>end+2) break;
     if(i>=16383) break; }
   if(!end) end= n<16384? n : 16384;
+  { static int wm=-1; if(wm<0){ const char* e=getenv("SWR_SM86_WSYNC"); wm= e? atoi(e) : 0; }
+    g_ws=0; g_ws_st=g_ws_ld=0; g_tens=0;
+    for(u32 i=0;i<end && !g_tens;i++){ W128 w; memcpy(&w,code+hdr+i*16,16); u32 op=F(&w,0,12); if(op==0x23c||op==0x23a||op==0x83b) g_tens=1; }
+    g_ws= (wm==2 && !has_sph) || (wm==1 && g_tens); }
   { /* which predicates the shader uses, and which uniform ones: those get the free ones */
     u32 usedp=0, usedu=0, uall=0; int ufirst[8], ulast[8]; for(int k=0;k<8;k++){ ufirst[k]=-1; ulast[k]=-1; }
     for(u32 i=0;i<end;i++){ W128 w; memcpy(&w,code+hdr+i*16,16); u32 op=F(&w,0,12), o9=op&0x1FF; int un=(o9&0x180)==0x080 && F(&w,91,1);
