@@ -139,6 +139,13 @@ public:
 
     void EraseResolveShadow(VkImage msaa_image);
 
+    /// (starfox) Star Fox's DLSS stand-in through AMD FSR 1 (EASU upscale + RCAS sharpening) instead of a bilinear blit:
+    /// src (the game's colour) -> dst (the DLSS output), sizes as allocated (rescaled). False = not done
+    bool SwrFsrBlit(Image& dst, Image& src, ImageView& src_view, VkExtent2D dst_extent, VkExtent2D src_extent);
+    std::shared_ptr<class FSR> swr_fsr;
+    VkExtent2D swr_fsr_extent{};
+    size_t swr_fsr_index{};
+
     std::span<const VkFormat> ViewFormats(PixelFormat format) {
         return view_formats[static_cast<std::size_t>(format)];
     }

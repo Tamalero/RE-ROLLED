@@ -26,6 +26,7 @@
 
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/renderer_vulkan/blit_image.h"
+#include "video_core/renderer_vulkan/present/fsr.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
@@ -1262,6 +1263,62 @@ void TextureCacheRuntime::ReinterpretImage(Image& dst, Image& src,
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
                        0, {}, {}, post_barriers);
     });
+}
+
+bool TextureCacheRuntime::SwrFsrBlit(Image& dst, Image& src, ImageView& src_view, VkExtent2D dst_extent,
+                                     VkExtent2D src_extent) {
+    static constexpr size_t SETS = 3;   // cycled: the GPU may still read the previous frames' sets
+    if (dst_extent.width == 0 || dst_extent.height == 0 || src_extent.width == 0 || src_extent.height == 0) {
+        return false;
+    }
+    if (!swr_fsr || swr_fsr_extent.width != dst_extent.width || swr_fsr_extent.height != dst_extent.height) {
+        scheduler.Finish();   // the old instance's images may still be in use
+        swr_fsr = std::make_shared<FSR>(device, memory_allocator, SETS, dst_extent);
+        swr_fsr_extent = dst_extent;
+        LOG_INFO(Render_Vulkan, "FSR 1 stand-in for the game's upscale: {}x{} -> {}x{}", src_extent.width,
+                 src_extent.height, dst_extent.width, dst_extent.height);
+    }
+    const size_t idx = swr_fsr_index++ % SETS;
+    swr_fsr->Draw(device, scheduler, idx, src.Handle(), src_view.Handle(Shader::TextureType::Color2D), src_extent,
+                  Common::Rectangle<f32>{0.0f, 0.0f, 1.0f, 1.0f});
+    const VkImage out = swr_fsr->OutputImage(idx);
+    const VkImage dimg = dst.Handle();
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([out, dimg, dst_extent](vk::CommandBuffer cmdbuf) {
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        const VkImageMemoryBarrier out_ready{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = out, .subresourceRange = range};
+        const VkImageMemoryBarrier dst_ready{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = dimg, .subresourceRange = range};
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, out_ready);
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, dst_ready);
+        const VkImageBlit region{
+            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .srcOffsets = {{0, 0, 0}, {static_cast<s32>(dst_extent.width), static_cast<s32>(dst_extent.height), 1}},
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .dstOffsets = {{0, 0, 0}, {static_cast<s32>(dst_extent.width), static_cast<s32>(dst_extent.height), 1}},
+        };
+        cmdbuf.BlitImage(out, VK_IMAGE_LAYOUT_GENERAL, dimg, VK_IMAGE_LAYOUT_GENERAL, region, VK_FILTER_NEAREST);
+        const VkImageMemoryBarrier dst_done{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = dimg, .subresourceRange = range};
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, dst_done);
+    });
+    // FSR bound its own pipeline, descriptor set, viewport and render passes: without this the game's next draws ran
+    // with them (diamond-shaped geometry, garbled subtitles on VM 102)
+    scheduler.InvalidateState();
+    return true;
 }
 
 void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst, ImageView& src,

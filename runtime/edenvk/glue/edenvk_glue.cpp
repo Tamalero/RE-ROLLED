@@ -214,6 +214,9 @@ int edenvk_start(int type, void* display, void* surface, u32 w, u32 h) {
                        : f == "lanczos" ? SF::Lanczos : f == "scaleforce" ? SF::ScaleForce : f == "fsr" ? SF::Fsr : f == "area" ? SF::Area
                        : f == "mitchell" ? SF::Mitchell : f == "bspline" ? SF::BSpline : SF::Bilinear;
             Settings::values.scaling_filter.SetValue(v);
+            // (starfox) FSR's RCAS sharpening, in hundredths of a stop (0 = sharpest; Eden's default 25): it amplifies the
+            // dithered noise Star Fox's DLSS would clean up, so the game's upscale stand-in wants less. SWR_EVK_FSR_SHARP=<n>
+            if (const char* sh = getenv("SWR_EVK_FSR_SHARP")) Settings::values.fsr_sharpening_slider.SetValue(atoi(sh));
             if (const char* a = getenv("SWR_EVK_AA")) {
                 Settings::values.anti_aliasing.SetValue(!strcmp(a, "smaa") ? Settings::AntiAliasing::Smaa
                                                         : !strcmp(a, "fxaa") ? Settings::AntiAliasing::Fxaa : Settings::AntiAliasing::None);

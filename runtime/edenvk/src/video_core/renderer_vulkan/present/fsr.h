@@ -21,6 +21,8 @@ public:
     VkImageView Draw(const Device& device, Scheduler& scheduler, size_t image_index, VkImage source_image,
                      VkImageView source_image_view, VkExtent2D input_image_extent,
                      const Common::Rectangle<f32>& crop_rect);
+    /// SwitchRecomp: the image Draw's result is in (RCAS output, VK_IMAGE_LAYOUT_GENERAL, RGBA16F)
+    [[nodiscard]] VkImage OutputImage(size_t image_index) const { return *m_dynamic_images[image_index].images[Rcas]; }
 
 private:
     void CreateImages(const Device& device);

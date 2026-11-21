@@ -30,6 +30,7 @@
 extern "C" unsigned long long gmmu_translate(unsigned long long);   // (starfox) the runtime's own GPU page table (nvdrv.c)
 
 extern unsigned long long swr_present_count;   // (starfox) glue/edenvk_glue.cpp
+
 namespace VideoCommon {
 
 using Tegra::Texture::TICEntry;
@@ -815,6 +816,17 @@ bool TextureCache<P>::SwrBlitByAddress(GPUVAddr src_addr, GPUVAddr dst_addr) {
         const Region2D src_region{.start = {.x = 0, .y = 0}, .end = extent(src_id)};
         const Region2D dst_region{.start = {.x = 0, .y = 0}, .end = extent(dst_id)};
         Framebuffer* const dst_framebuffer = &slot_framebuffers[dst_fb];
+        // (starfox) SWR_EVK_UPSCALER=fsr (default) | bilinear: AMD FSR 1 (EASU + RCAS) for the game's upscale, any GPU
+        // SWR_EVK_UPSCALER=alt: FSR and bilinear on alternate frames (side-by-side comparisons of nearly identical frames)
+        static const int mode = [] { const char* e = std::getenv("SWR_EVK_UPSCALER"); const std::string_view v = e ? e : "fsr";
+                                     return v == "bilinear" ? 0 : v == "alt" ? 2 : 1; }();
+        // (alt: by the runtime's present count - the stand-in runs for both of the game's outputs a frame, and frame_tick ticks twice)
+        const bool fsr = mode == 1 || (mode == 2 && ((swr_present_count >> 1) & 1));   // (cutscene frames are presented twice)
+        if (fsr && runtime.SwrFsrBlit(slot_images[dst_id], slot_images[src_id], slot_image_views[src_view_id],
+                                      VkExtent2D{static_cast<u32>(dst_region.end.x), static_cast<u32>(dst_region.end.y)},
+                                      VkExtent2D{static_cast<u32>(src_region.end.x), static_cast<u32>(src_region.end.y)})) {
+            return true;
+        }
         runtime.BlitImage(dst_framebuffer, slot_image_views[dst_view_id], slot_image_views[src_view_id], dst_region,
                           src_region, Tegra::Engines::Fermi2D::Filter::Bilinear,
                           Tegra::Engines::Fermi2D::Operation::SrcCopy);
