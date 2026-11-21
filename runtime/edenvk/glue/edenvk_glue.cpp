@@ -101,6 +101,8 @@ void Core::System::GatherGPUDirtyMemory(std::function<void(PAddr, size_t)>& cb) 
 void Core::SwrDeviceWritten(DAddr a, size_t n) { edenvk_dirty_self(a, n); }
 
 // (starfox) Switch 2 descriptors: ignore Maxwell's layer-base bits (textures/texture.h BaseLayer), unless SWR_EVK_TIC_BASELAYER=1
+extern "C" int g_opt_docked;           // runtime main.c (docked=1)
+extern "C" char g_swr_upscale[24];     // runtime main.c: the window title shows it
 extern "C" int swr_tic_no_base_layer = 0;
 extern "C" int swr_gob_alt = 0;   // (starfox) Switch 2 GOB layout for CPU-side (un)swizzles, read by textures/decoders.cpp
 
@@ -567,7 +569,10 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
             const bool nv = g->gpu->Renderer().GetDeviceVendor() == "Nvidia";
             const bool autom = !up || !strcmp(up, "auto");
             off = getenv("SWR_NO_DLSS_STANDIN") != nullptr || (up && !strcmp(up, "native")) || (autom && !nv);
-            if (!off && !getenv("SWR_EVK_FSR_SHARP")) Settings::values.fsr_sharpening_slider.SetValue(100);   // softer than Eden's 25 (the tester: fur pixelated)
+            // RCAS sharpening, hundredths of a stop (0 = sharpest, Eden 25). Handheld 100 (the tester: fur pixelated at 25);
+            // docked 200 = the softest: the skipped temporal network leaves the 1080p frame aliased and RCAS made it brutal
+            if (!off && !getenv("SWR_EVK_FSR_SHARP")) Settings::values.fsr_sharpening_slider.SetValue(g_opt_docked ? 200 : 100);
+            std::snprintf(g_swr_upscale, sizeof g_swr_upscale, "%s", off ? "native" : autom ? "FSR" : up);
             logf_(1, "vulkan: upscale: %s%s\n", off ? "the game's own pass" : autom ? "fsr" : up, autom ? " (auto)" : "");
             const char* e = getenv("SWR_DLSS_SRC"); srcva = e ? strtoull(e, nullptr, 16) : 0x81311d2000ull;
             e = getenv("SWR_DLSS_DST"); const char* p = e ? e : "81226f1000,81118f1000";

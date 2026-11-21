@@ -110,7 +110,7 @@ static const char* HELP=
   "F11 / Alt+Enter = fullscreen   Esc = quit";
 
 void video_init(const char* title){
-  snprintf(g_title,sizeof g_title,"%s - SwitchRecomp  (F1 help)",title);
+  snprintf(g_title,sizeof g_title,"%s - SwitchRecomp [%s]  (F1 help)",title,g_opt_docked? "DOCKED" : "HANDHELD");   /* (starfox) which mode runs (the tester) */
   XInitThreads();
   /* let mesa run its own glthread so the driver work isn't on our GPU thread (deck, AMD/intel on linux) */
   if(!getenv("SWR_NO_GLTHREAD")) setenv("mesa_glthread","true",0);
@@ -233,7 +233,8 @@ void video_poll(void){
     static u64 last_ns; static int last_frames, off=-1; if(off<0) off=getenv("SWR_NO_TITLE_STATS")!=NULL;
     u64 now=plat_ns(); if(!off && win && now-last_ns>=500000000ull){
       double dt= last_ns? (now-last_ns)/1e9 : 0; double fps= dt>0? (g_frames-last_frames)/dt : 0;
-      char t[400]; snprintf(t,sizeof t,"%s | frame %d | %.1f FPS | %.0f s",g_title,g_frames,fps,(now-g_start)/1e9);
+      extern char g_swr_upscale[24];
+      char t[400]; snprintf(t,sizeof t,"%s%s%s | frame %d | %.1f FPS | %.0f s",g_title,g_swr_upscale[0]? " | upscale " : "",g_swr_upscale,g_frames,fps,(now-g_start)/1e9);
       XStoreName(dpy,win,t); last_ns=now; last_frames=g_frames; } }
   while(XPending(dpy)){ XEvent e; XNextEvent(dpy,&e);
     if(e.type==KeyPress) key_down(&e.xkey);
