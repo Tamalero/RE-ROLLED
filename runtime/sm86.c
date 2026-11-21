@@ -176,6 +176,70 @@ static void t_h2f(Lw* L, u32 d, u32 src, int high, int neg, int abs){   /* F2F.F
   put(L,MX(0x5ca8,d,0,src)|2ull<<8|1ull<<10|(u64)high<<41|(u64)neg<<45|(u64)abs<<49); }
 static void t_f2h(Lw* L, u32 r){ put(L,MX(0x5ca8,r,0,r)|1ull<<8|2ull<<10); }                     /* F2F.F16.F32 (RN) */
 static void t_pack(Lw* L, u32 d, u32 hi, u32 lo){ put(L,MX(0x5c18,d,hi,lo)|16ull<<39); }          /* d = hi<<16 + lo */
+/* (starfox 11-21, docked mode) packed-half ALU ops of the docked DLSS network, after Lichii's lower_to_maxwell.h (GPL-3.0):
+   HFMA2 (all forms, .RELU), HMUL2, HSET2 and IDP.2A. Immediate / cbuf operands go through scratch R253/R254 */
+typedef struct { u32 reg, swz; int abs, neg; } HSrc;
+static HSrc hsrc(Lw* L, const W128* w, u32 which, u32 scratch){
+  HSrc h;
+  if(which==0){ h.reg=gr(L,F(w,24,8)); h.swz=F(w,74,2); h.abs=F(w,73,1); h.neg=F(w,72,1); return h; }
+  u32 form=F(w,9,3); int wide= which==1? (form==4||form==5) : (form==2||form==3);
+  if(wide){ int imm= form==2||form==4;
+    if(imm) mov32i(L,scratch,F(w,32,32)); else movc(L,scratch,F(w,54,5),F(w,38,16));
+    h.reg=scratch; h.swz= imm? 0 : F(w,60,2); h.abs= !imm && F(w,62,1); h.neg= !imm && F(w,63,1); return h; }
+  int up= which==2 || form==2 || form==3;
+  h.reg=gr(L,F(w,up?64:32,8)); h.swz=F(w,up?81:60,2); h.abs=F(w,up?83:62,1); h.neg=F(w,up?84:63,1); return h; }
+#define MXH(op,d,a,b) ((u64)(op)<<48|(u64)(d)|(u64)(a)<<8|(u64)(b)<<20)
+/* per-half max(x, 0) of r into d (F2F each half to f32, FMNMX with RZ, back): R249..R252 */
+static void h_relu(Lw* L, u32 d, u32 r){
+  for(u32 l=0;l<2;l++){
+    put(L,MXH(0x5ca8,249,0,r)|2ull<<8|1ull<<10|(u64)l<<41);
+    put(L,MXH(0x5c60,251+l,249,RZ)|7ull<<39|1ull<<42);
+    put(L,MXH(0x5ca8,251+l,0,251+l)|1ull<<8|2ull<<10); }
+  put(L,MXH(0x5c18,d,252,251)|16ull<<39); }
+static int lower_half(Lw* L, const W128* w, u32 i, u32 op12, u32 d){
+  static int off=-1; if(off<0) off= getenv("SWR_SM86_HALF_OLD")!=NULL;
+  if(off) return 0;
+  (void)i;
+  switch(op12){
+  case 0x231: case 0x431: case 0x631: case 0x831: case 0xa31: { /* HFMA2 */
+    int relu=F(w,79,1);
+    u32 rp=F(w,87,4);   /* with .RELU: a predicate that enables the clamp (PT = always) */
+    if(F(w,78,1) || F(w,85,1) || F(w,91,1) || (relu? (F(w,77,1) || (rp!=7 && ((L->guard>>16)&0xF)!=7)) : rp!=0)) return 0;
+    HSrc a=hsrc(L,w,0,0), b=hsrc(L,w,1,253), c=hsrc(L,w,2,254);
+    if(F(w,86,1)) return 0;
+    if(b.abs || c.abs) return 0;
+    if(a.abs){ put(L,MXH(0x0400,250,a.reg,a.swz==1? 0x7fffffffu : 0x7fff7fffu)); a.reg=250; a.abs=0; }
+    u32 prec= F(w,76,1)? 2 : F(w,80,1);
+    u32 dst= relu? 254 : d;
+    put(L,MXH(0x5d00,dst,a.reg,b.reg)|(u64)b.swz<<28|(u64)c.neg<<30|(u64)(a.neg!=b.neg)<<31|(u64)F(w,77,1)<<32|
+          (u64)c.swz<<35|(u64)prec<<37|(u64)c.reg<<39|(u64)a.swz<<47);
+    if(relu && rp==7) h_relu(L,d,254);
+    else if(relu){ movr(L,d,254); u64 gd=L->guard; L->guard=FLD(rp&7,16)|FLD(rp>>3,19); h_relu(L,d,254); L->guard=gd; }
+    return 1; }
+  case 0x232: case 0x832: case 0xa32: { /* HMUL2 */
+    if(F(w,78,2) || F(w,81,10) || F(w,91,1)) return 0;
+    HSrc a=hsrc(L,w,0,0), b=hsrc(L,w,1,253); u32 prec= F(w,76,1)? 2 : F(w,80,1);
+    put(L,MXH(0x5d08,d,a.reg,b.reg)|(u64)b.swz<<28|(u64)b.abs<<30|(u64)(a.neg!=b.neg)<<31|(u64)F(w,77,1)<<32|
+          (u64)prec<<39|(u64)a.abs<<44|(u64)a.swz<<47);
+    return 1; }
+  case 0x233: case 0x433: case 0x633: { /* HSET2 */
+    u32 comb=F(w,69,2);
+    if(F(w,64,5) || comb>2 || F(w,81,6) || F(w,91,1) || (op12==0x233 && (F(w,32,32)&0x0fffff00u))) return 0;
+    HSrc a=hsrc(L,w,0,0), b=hsrc(L,w,op12==0x233? 1 : 2,253);
+    put(L,MXH(0x5d18,d,a.reg,b.reg)|(u64)b.swz<<28|(u64)b.abs<<30|(u64)b.neg<<31|(u64)F(w,76,4)<<35|(u64)F(w,87,4)<<39|
+          (u64)a.neg<<43|(u64)a.abs<<44|(u64)comb<<45|(u64)a.swz<<47|(u64)F(w,71,1)<<49|(u64)F(w,80,1)<<50);
+    return 1; }
+  case 0x226: { /* IDP.2A.LO.U16.U8 d = a.lo16 * b.byte0 + a.hi16 * b.byte1 + c */
+    if(((u32)(w->hi&0xFFFFFFFF)&~0xffu)!=0x1000 || F(w,40,24)) return 0;
+    u32 a=gr(L,F(w,24,8)), b=gr(L,F(w,32,8)), c=gr(L,F(w,64,8));
+    for(u32 k=0;k<2;k++){ put(L,MXH(0x3828,250+k,b,k*8)); put(L,MXH(0x0400,250+k,250+k,0xff)); }
+    put(L,MXH(0x5b00,252,a,250)|(u64)c<<39);                    /* XMAD a.lo * b0 + c */
+    put(L,MXH(0x5b00,d,a,251)|(u64)252<<39|1ull<<53);           /* XMAD a.hi * b1 + that */
+    return 1; }
+  }
+  return 0; }
+#undef MXH
+
 static int lower_tensor(Lw* L, const W128* w, u32 i, u32 op12, u32 d){
   static int on=-1; if(on<0){ const char* e=getenv("SWR_SM86_TENSOR"); on= !e || strcmp(e,"0"); }
   if(!on) return 0;
@@ -236,9 +300,10 @@ static int lower_tensor(Lw* L, const W128* w, u32 i, u32 op12, u32 d){
   case 0x83b: { /* LDSM.16.M88.{1,2,4} / .MT88 Rd, [Ra + imm]: lanes 8m..8m+7 give the row addresses of matrix m */
     if(g_ws){ if(g_ws_st) ws_mark(L); g_ws_ld=1; }
     const u32 cnt=1u<<F(w,72,2), tr=F(w,78,1); u32 ad=F(w,24,8); const u32 off=F(w,40,24);
-    if(F(w,72,2)==3 || (w2&~0x08004300u) || F(w,91,1) || F(w,32,8) || d%cnt || d+cnt>TA) return 0;
+    if(F(w,72,2)==3 || (w2&~0x08004300u) || (!F(w,91,1) && F(w,32,8)) || d%cnt || d+cnt>TA) return 0;
     gr(L,d+cnt-1); if(ad!=RZ) gr(L,ad);
-    if(ad!=RZ && ad>=d && ad<d+cnt){ put(L,MX(0x5c10,254,ad,RZ)); ad=254; }
+    if(F(w,91,1)){ put(L,MX(0x5c10,254,ad,ur(F(w,32,8)))); ad=254; }   /* [Ra + URb + imm] */
+    else if(ad!=RZ && ad>=d && ad<d+cnt){ put(L,MX(0x5c10,254,ad,RZ)); ad=254; }
     if(tr){ /* lane t gets stored rows 2(t%4), 2(t%4)+1 at column t/4 */
       put(L,MX(0xf0c8,246,0,0));
       put(L,MX(0x0400,247,246,3)); put(L,MX(0x3848,247,247,1));   /* 2(t%4) */
@@ -260,14 +325,15 @@ static int lower_tensor(Lw* L, const W128* w, u32 i, u32 op12, u32 d){
       put(L,MX(0x5c10,253,253,250));
       put(L,MX(0xef48,d+m,253,0)|(u64)off<<20|4ull<<48); }         /* LDS.32 */
     return 1; }
-  case 0x240: { /* HMNMX2 Rd, Ra, Rb, Pp (register form): per-half min/max through f32 */
-    if(F(w,9,3)!=1 || F(w,76,11) || F(w,91,1)) return 0;
-    const u32 ra=F(w,24,8), rb=F(w,32,8), sa=F(w,74,2), sb=F(w,60,2);
+  case 0x240: case 0x840: { /* HMNMX2 Rd, Ra, Rb|imm, Pp: per-half min/max through f32 (0x840: b = two immediate halves) */
+    if((op12==0x240 && F(w,9,3)!=1) || F(w,76,11) || F(w,91,1)) return 0;
+    const u32 ra=F(w,24,8), sa=F(w,74,2); u32 rb=F(w,32,8), sb=F(w,60,2);
+    if(op12==0x840){ mov32i(L,253,F(w,32,32)); rb=253; sb=0; }
     if(sa==1 || sb==1) return 0;
-    gr(L,ra); gr(L,rb);
+    gr(L,ra); if(rb!=253) gr(L,rb);
     for(u32 l=0;l<2;l++){
       t_h2f(L,249,ra, sa==3 || (sa==0 && l==1), (int)F(w,72,1),(int)F(w,73,1));
-      t_h2f(L,250,rb, sb==3 || (sb==0 && l==1), (int)F(w,63,1),(int)F(w,62,1));
+      t_h2f(L,250,rb, sb==3 || (sb==0 && l==1), op12==0x840? 0 : (int)F(w,63,1), op12==0x840? 0 : (int)F(w,62,1));
       put(L,MX(0x5c60,251+l,249,250)|(u64)F(w,87,3)<<39|(u64)F(w,90,1)<<42);
       t_f2h(L,251+l); }
     t_pack(L,d,252,251);
@@ -326,6 +392,7 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
     case 0x025: { /* IMAD.WIDE(.U32) Rd:Rd+1 = a * b + Rc:Rc+1 (signed when bit 73), b a register or an immediate
                      (Ocarina of Time's pointer + offset math). our own pseudo op, shader.c does the 64 bit math */
       bc(L,w,form,uni,&b,&c); int sg=F(w,73,1);
+      if(!uni && c.k==K_C && F(w,81,3)==7 && d!=RZ){ movc(L,SB,c.idx,c.off); movc(L,S1,c.idx,c.off+4); c.k=K_R; c.v=SB; }   /* (starfox) c = cbuf pair (0x625) */
       if(uni || F(w,81,3)!=7 || d==RZ || c.k!=K_R || (c.v!=RZ && (c.v&1))){ untr(L,i,op12); return; }
       if(b.k!=K_R) toreg(L,&b,S1);
       gr(L,d+1); put(L,P("1111000000010---")|d|FLD(a.v,8)|FLD(b.v,20)|FLD(c.v,39)|FLD(sg,48)); return; }
@@ -466,6 +533,7 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
       put(L,P(pt[f])|bb|d|FLD(nt,40)|FLD(F(w,73,1),48)|FLD(F(w,74,1),41)); return; }
     case 0x101: { /* BREV -> SHR.W with the reverse bit, by 0 */
       b=slot32(L,w,form); u32 s=toreg(L,&b,S1); put(L,P("0011100-00101---")|FLD(s,8)|d|FLD(1,39)|FLD(1,40)); return; }
+    case 0x032: case 0x033: case 0x026: if(lower_half(L,w,i,op12,d)) return; untr(L,i,op12); return;
     case 0x030: { /* HADD2, register form (the HUD glyph shader turns its coverage into a float with it) */
       if(form!=1){ untr(L,i,op12); return; }
       u32 rb=gr(L,F(w,32,8));
@@ -485,7 +553,8 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
     case 0x031: case 0x035: { /* HFMA2 used as a move: HFMA2.MMA Rd, -RZ, RZ, imm */
       bc(L,w,form,0,&b,&c);
       if(a.v==RZ && b.k==K_R && b.v==RZ){ if(c.k==K_I) mov32i(L,d,c.v); else if(c.k==K_C) movc(L,d,c.idx,c.off); else movr(L,d,c.v); return; }
-      if(a.v==RZ && b.k==K_I && b.v==0){ if(c.k==K_R) movr(L,d,c.v); else untr(L,i,op12); return; }
+      if(a.v==RZ && b.k==K_I && b.v==0 && c.k==K_R){ movr(L,d,c.v); return; }
+      if(lower_half(L,w,i,op12,d)) return;
       untr(L,i,op12); return; }
     case 0x148: return;   /* WARPSYNC */
     case 0x022: { /* FSWZADD (immediate lane codes only): the quad add behind derivatives. Ampere's lane codes 1 and 2
@@ -499,7 +568,7 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
   { /* (debug) SWR_SM86_ZERO_AT=<hex byte offset>[,...]: in programs with tensor ops, that instruction writes 0 to Rd instead */
     static int nz=-1; static u32 zo[8]; if(nz<0){ nz=0; const char* e=getenv("SWR_SM86_ZERO_AT"); while(e && *e && nz<8){ char* q; zo[nz++]=(u32)strtoul(e,&q,16); e= *q==','? q+1 : q; if(q==e && *q!=',') break; } }
     if(g_tens) for(int k=0;k<nz;k++) if(zo[k]==i*16){ movr(L,d,RZ); if(op12==0x23c) movr(L,d+1,RZ); return; } }
-  if((op12==0x23c || op12==0x23a || op12==0x83b || op12==0x240) && lower_tensor(L,w,i,op12,d)) return;
+  if((op12==0x23c || op12==0x23a || op12==0x83b || op12==0x240 || op12==0x840) && lower_tensor(L,w,i,op12,d)) return;
 
   switch(op12){
   case 0x919: case 0x9c3: put(L,P("1111000011001---")|FLD(F(w,72,8),20)|d); return;               /* S2R, S2UR */

@@ -145,6 +145,8 @@ public:
     std::shared_ptr<class FSR> swr_fsr;
     VkExtent2D swr_fsr_extent{};
     size_t swr_fsr_index{};
+    vk::Image swr_raw8;   // (starfox) RGBA8 UNORM staging: the FSR result goes into an sRGB image raw, as the game's SUST does
+    VkExtent2D swr_raw8_extent{};
 
     std::span<const VkFormat> ViewFormats(PixelFormat format) {
         return view_formats[static_cast<std::size_t>(format)];

@@ -1,3 +1,6 @@
+#include <type_traits>
+#include <cstdlib>
+#include <cstdio>
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -30,6 +33,7 @@
 #include "shader_recompiler/frontend/ir/value.h"
 #include "shader_recompiler/ir_opt/passes.h"
 
+thread_local unsigned long long swr_ssa_hash;   // SwitchRecomp (debug): the program being translated (vk_pipeline_cache.cpp)
 namespace Shader::Optimization {
 namespace {
 struct FlagTag {
@@ -208,6 +212,14 @@ public:
                     stack.emplace_back(imm_preds.front());
                     break;
                 } else {
+                    if (imm_preds.empty()) {   // SwitchRecomp (debug) SWR_EVK_UNDEF_LOG=1: a read with no write before it
+                        static const bool ul = std::getenv("SWR_EVK_UNDEF_LOG") != nullptr;
+                        if (ul) {
+                            if constexpr (std::is_same_v<Type, IR::Reg>) std::fprintf(stderr, "ssa: %016llx undefined read of R%u\n", swr_ssa_hash, static_cast<unsigned>(variable));
+                            else if constexpr (std::is_same_v<Type, IR::Pred>) std::fprintf(stderr, "ssa: %016llx undefined read of P%u\n", swr_ssa_hash, static_cast<unsigned>(variable));
+                            else std::fprintf(stderr, "ssa: undefined read of another variable\n");
+                        }
+                    }
                     // Break potential cycles with operandless phi
                     IR::Inst* const phi{&*block->PrependNewInst(block->begin(), IR::Opcode::Phi)};
                     phi->SetFlags(IR::TypeOf(UndefOpcode(variable)));

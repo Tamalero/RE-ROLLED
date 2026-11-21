@@ -116,6 +116,25 @@ void TranslatorVisitor::SWR_REDUX(u64 insn) {
     X(dest, r);
 }
 
+// sm86.c's IMAD.WIDE: Rd:Rd+1 = a * b + Rc:Rc+1, 32x32 -> 64 (signed when bit 48). d 0-7, a 8-15, b 20-27, c 39-46.
+// (starfox 11-21) Eden had no translator for it: every IMAD.WIDE of a Switch 2 program was an "Invalid insn"
+void TranslatorVisitor::SWR_IMADW(u64 insn) {
+    const auto reg = [](u64 v) { return static_cast<IR::Reg>(v & 0xFF); };
+    const IR::Reg d{reg(insn)}, ra{reg(insn >> 8)}, rb{reg(insn >> 20)}, rc{reg(insn >> 39)};
+    const bool sg{((insn >> 48) & 1) != 0};
+    const IR::U32 a{X(ra)}, b{X(rb)};
+    const IR::U32 c_lo{rc == IR::Reg::RZ ? ir.Imm32(0) : X(rc)};
+    const IR::U32 c_hi{rc == IR::Reg::RZ ? ir.Imm32(0) : X(rc + 1)};
+    const IR::U32 lo{ir.IMul(a, b)};
+    const IR::U32 hi{MulHi(ir, a, b, sg, sg)};
+    const IR::U32 sum_lo{ir.IAdd(lo, c_lo)};
+    const IR::U32 carry{ir.Select(ir.ILessThan(sum_lo, lo, false), ir.Imm32(1), ir.Imm32(0))};
+    const IR::U32 sum_hi{ir.IAdd(ir.IAdd(hi, c_hi), carry)};
+    if (d == IR::Reg::RZ) return;
+    X(d, sum_lo);
+    X(d + 1, sum_hi);
+}
+
 void TranslatorVisitor::SWR_ISBE(u64) {
     throw NotImplementedException("Mesh stage buffer (ISBE)");
 }

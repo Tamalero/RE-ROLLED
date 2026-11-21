@@ -586,7 +586,9 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
 
     if (is_nvidia) {
         const auto arch = GetNvidiaArch();
-        if (arch >= NvidiaArchitecture::Arch_AmpereOrNewer) {
+        // SwitchRecomp (starfox 11-21) SWR_EVK_NV_FP16=1: keep native float16 (test: Star Fox's upscaler network on the 4090)
+        static const bool keep_fp16 = [] { const char* e = std::getenv("SWR_EVK_NV_FP16"); return e && *e == '1'; }();
+        if (arch >= NvidiaArchitecture::Arch_AmpereOrNewer && !keep_fp16) {
             LOG_WARNING(Render_Vulkan, "Ampere and newer have broken float16 math");
             features.shader_float16_int8.shaderFloat16 = false;
         }

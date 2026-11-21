@@ -1,3 +1,4 @@
+#include <cstdlib>
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -601,7 +602,8 @@ void EmitContext::DefineLocalMemory(const IR::Program& program) {
 }
 
 void EmitContext::DefineSharedMemory(const IR::Program& program) {
-    uses_explicit_workgroup_layout =
+    static const bool no_wgl = [] { const char* e = std::getenv("SWR_EVK_NO_WG_LAYOUT"); return e && *e == '1'; }();   // SwitchRecomp (test)
+    uses_explicit_workgroup_layout = !no_wgl &&
         profile.support_explicit_workgroup_layout &&
         (!program.info.uses_int8 || profile.support_workgroup_layout_8bit_access) &&
         (!program.info.uses_int16 || profile.support_workgroup_layout_16bit_access);

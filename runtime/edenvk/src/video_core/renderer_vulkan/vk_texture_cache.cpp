@@ -27,6 +27,7 @@
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/renderer_vulkan/blit_image.h"
 #include "video_core/renderer_vulkan/present/fsr.h"
+#include "video_core/renderer_vulkan/present/util.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
@@ -1283,8 +1284,18 @@ bool TextureCacheRuntime::SwrFsrBlit(Image& dst, Image& src, ImageView& src_view
                   Common::Rectangle<f32>{0.0f, 0.0f, 1.0f, 1.0f});
     const VkImage out = swr_fsr->OutputImage(idx);
     const VkImage dimg = dst.Handle();
+    // (starfox 11-21) The game's upscale writes its sRGB output with SUST, which stores values raw (no sRGB encode);
+    // a blit into the sRGB image encodes them, so everything was encoded twice: too bright, posterized darks (the tester).
+    // For an 8-bit sRGB destination: blit into RGBA8 UNORM staging (no encode), then copy the bytes over
+    const bool raw = dst.info.format == VideoCore::Surface::PixelFormat::A8B8G8R8_SRGB && !std::getenv("SWR_EVK_FSR_ENCODE");
+    if (raw && (!swr_raw8 || swr_raw8_extent.width != dst_extent.width || swr_raw8_extent.height != dst_extent.height)) {
+        scheduler.Finish();
+        swr_raw8 = CreateWrappedImage(memory_allocator, dst_extent, VK_FORMAT_R8G8B8A8_UNORM);
+        swr_raw8_extent = dst_extent;
+    }
+    const VkImage stage = raw ? *swr_raw8 : VK_NULL_HANDLE;
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([out, dimg, dst_extent](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([out, dimg, dst_extent, stage](vk::CommandBuffer cmdbuf) {
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         const VkImageMemoryBarrier out_ready{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr,
@@ -1306,7 +1317,30 @@ bool TextureCacheRuntime::SwrFsrBlit(Image& dst, Image& src, ImageView& src_view
             .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
             .dstOffsets = {{0, 0, 0}, {static_cast<s32>(dst_extent.width), static_cast<s32>(dst_extent.height), 1}},
         };
-        cmdbuf.BlitImage(out, VK_IMAGE_LAYOUT_GENERAL, dimg, VK_IMAGE_LAYOUT_GENERAL, region, VK_FILTER_NEAREST);
+        if (stage) {
+            const VkImageMemoryBarrier st_ready{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = stage, .subresourceRange = range};
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, st_ready);
+            cmdbuf.BlitImage(out, VK_IMAGE_LAYOUT_GENERAL, stage, VK_IMAGE_LAYOUT_GENERAL, region, VK_FILTER_NEAREST);
+            const VkImageMemoryBarrier st_done{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = stage, .subresourceRange = range};
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, st_done);
+            const VkImageCopy copy{
+                .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffset = {0, 0, 0},
+                .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffset = {0, 0, 0},
+                .extent = {dst_extent.width, dst_extent.height, 1}};
+            cmdbuf.CopyImage(stage, VK_IMAGE_LAYOUT_GENERAL, dimg, VK_IMAGE_LAYOUT_GENERAL, copy);
+        } else {
+            cmdbuf.BlitImage(out, VK_IMAGE_LAYOUT_GENERAL, dimg, VK_IMAGE_LAYOUT_GENERAL, region, VK_FILTER_NEAREST);
+        }
         const VkImageMemoryBarrier dst_done{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr,
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,

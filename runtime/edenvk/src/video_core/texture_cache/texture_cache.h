@@ -30,6 +30,7 @@
 extern "C" unsigned long long gmmu_translate(unsigned long long);   // (starfox) the runtime's own GPU page table (nvdrv.c)
 
 extern unsigned long long swr_present_count;   // (starfox) glue/edenvk_glue.cpp
+extern int swr_blit_plain;   // (starfox) glue: SwrBlitByAddress makes a plain copy (the docked network stand-in), no FSR
 
 namespace VideoCommon {
 
@@ -821,7 +822,7 @@ bool TextureCache<P>::SwrBlitByAddress(GPUVAddr src_addr, GPUVAddr dst_addr) {
         static const int mode = [] { const char* e = std::getenv("SWR_EVK_UPSCALER"); const std::string_view v = e ? e : "fsr";   // (only reached when the glue's stand-in is on)
                                      return v == "bilinear" ? 0 : v == "alt" ? 2 : 1; }();
         // (alt: by the runtime's present count - the stand-in runs for both of the game's outputs a frame, and frame_tick ticks twice)
-        const bool fsr = mode == 1 || (mode == 2 && ((swr_present_count >> 1) & 1));   // (cutscene frames are presented twice)
+        const bool fsr = !swr_blit_plain && (mode == 1 || (mode == 2 && ((swr_present_count >> 1) & 1)));   // (cutscene frames are presented twice)
         if (fsr && runtime.SwrFsrBlit(slot_images[dst_id], slot_images[src_id], slot_image_views[src_view_id],
                                       VkExtent2D{static_cast<u32>(dst_region.end.x), static_cast<u32>(dst_region.end.y)},
                                       VkExtent2D{static_cast<u32>(src_region.end.x), static_cast<u32>(src_region.end.y)})) {

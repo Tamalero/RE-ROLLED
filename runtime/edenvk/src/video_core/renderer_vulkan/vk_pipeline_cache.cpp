@@ -53,6 +53,7 @@
 #include "../../android/app/src/main/jni/android_settings.h"
 #endif
 
+extern thread_local unsigned long long swr_ssa_hash;   // SwitchRecomp: shader_recompiler/ir_opt/ssa_rewrite_pass.cpp
 namespace Vulkan {
 
 namespace {
@@ -1009,6 +1010,7 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
         env.Dump(hash, key.unique_hash);
     }
 
+    ::swr_ssa_hash = key.unique_hash;   // SwitchRecomp (debug): for SWR_EVK_UNDEF_LOG
     auto program{TranslateProgram(pools.inst, pools.block, env, cfg, host_info)};
     const VkDriverIdKHR driver_id = device.GetDriverID();
     const bool needs_shared_mem_clamp =
@@ -1026,6 +1028,14 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     const std::vector<u32> code{EmitSPIRV(profile, program)};
     device.SaveShader(code);
     vk::ShaderModule spv_module{BuildShader(device, code)};
+    {   // (starfox) SWR_EVK_SPV_DUMP=1: compute SPIR-V too, to evkspv/<hash>_cs.spv
+        static const bool spv_dump = std::getenv("SWR_EVK_SPV_DUMP") != nullptr;
+        if (spv_dump) {
+            std::filesystem::create_directories("evkspv");
+            const std::string fn = fmt::format("evkspv/{:016x}_cs.spv", key.unique_hash);
+            if (std::FILE* f = std::fopen(fn.c_str(), "wb")) { std::fwrite(code.data(), sizeof(u32), code.size(), f); std::fclose(f); }
+        }
+    }
 
     // Text log + .spv dump. Same split as the graphics path.
     const bool should_log = GPU::Logging::IsActive();

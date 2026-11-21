@@ -596,7 +596,10 @@ void FileEnvironment::Deserialize(std::ifstream& file) {
             for (size_t i = 0; i < bsize / sizeof(u64); ++i) {   // sm86.c's untranslated marker: 0xFFFF << 48 | op << 32 | index
                 const u64 w = code[i];
                 const u32 op = static_cast<u32>(w >> 32) & 0xFFFF;
-                if ((w >> 48) == 0xFFFF && (op == 0x23c || op == 0x23a || op == 0x83b || op == 0x240)) { swr_stale = true; break; }
+                // ops sm86.c lowers since 11-21: tensor (HMMA LDSM MOVM HMNMX2), half (HFMA2 HMUL2 HSET2), IDP, IMAD.WIDE + cbuf
+                static constexpr u32 now_lowered[]{0x23c, 0x23a, 0x83b, 0x240, 0x840, 0x231, 0x431, 0x631, 0x831, 0xa31,
+                                                   0x232, 0x832, 0xa32, 0x233, 0x433, 0x633, 0x226, 0x625};
+                if ((w >> 48) == 0xFFFF && std::find(std::begin(now_lowered), std::end(now_lowered), op) != std::end(now_lowered)) { swr_stale = true; break; }
             }
         }
     }

@@ -47,6 +47,7 @@ unsigned long long swr_dlss_count;   // (starfox) DLSS stand-in copies so far
 unsigned long long swr_present_count;   // (starfox) presents so far
 int swr_trace_on;   // (starfox) SWR_EVK_TRACE=N[,M...]: trace every operation of the frame that ends at present N
 std::vector<std::array<u64, 4>> swr_last_gfx_images;   // vk_graphics_pipeline.cpp: the last draw's images (tracing)
+int swr_blit_plain;   // (starfox) texture_cache.h SwrBlitByAddress: plain blit while set
 std::vector<std::array<u64, 4>> swr_last_cs_images;   // (starfox) vk_compute_pipeline.cpp: the last dispatch's images
 
 extern "C" {
@@ -446,7 +447,44 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
             if (it->second) return;
         }
     }
+    // (starfox, docked) SWR_EVK_SKIP_NET (default on, =0 off): skip the docked temporal network's layers = compute programs with tensor ops
+    // (HMMA) that bind no image (they work on buffers). Learned per program on its first dispatch, which still runs
+    static const bool skip_net = [] { const char* e = getenv("SWR_EVK_SKIP_NET"); return !e || strcmp(e, "0"); }();   // default on (11-21): =0 runs the network
+    static std::unordered_map<u64, int> net_layer;   // -1 unknown, 0 no, 1 yes
+    const u64 swr_prog = code_base + qmd2[8];
+    // The network's result is what the frame's resolve draw reads (the prepass's RGBA16F output). Skipped, that image
+    // gets the scene colour instead: at the first skipped layer of a frame, blit the prepass's colour input (its first
+    // 1920x1080-class sampled texture) into its same-size RGBA16F output
+    static std::vector<std::array<u64, 4>> prev_images;
+    static unsigned long long net_blit_present = ~0ull;
+    if (skip_net) {
+        auto it = net_layer.find(swr_prog);
+        if (it != net_layer.end() && it->second == 1) {
+            extern unsigned long long swr_present_count;
+            if (net_blit_present != swr_present_count && !prev_images.empty()) {
+                net_blit_present = swr_present_count;
+                u64 src = 0, dst = 0, sw = 0, sh = 0;
+                for (const auto& im : prev_images) if ((im[3] >> 16) == 0 && !src && im[1] >= 640) { src = im[0]; sw = im[1]; sh = im[2]; }
+                for (const auto& im : prev_images) if ((im[3] >> 16) == 2 && (im[3] & 0xFFFF) == 16 && im[1] == sw && im[2] == sh) dst = im[0];
+                swr_blit_plain = 1;
+                const bool ok = src && dst && g->gpu->Renderer().ReadRasterizer()->SwrBlitByAddress(src, dst);
+                swr_blit_plain = 0;
+                static int nl; if (nl < 4) { nl++; logf_(1, "vulkan: network skipped: scene %llx -> network output %llx: %s\n", (unsigned long long)src, (unsigned long long)dst, ok ? "copied" : "not found"); }
+            }
+            return;
+        }
+    }
     kc.SwrLaunch(q);
+    if (skip_net) prev_images = swr_last_cs_images;
+    if (skip_net && !net_layer.count(swr_prog)) {
+        static std::vector<u8> code(0x40000);
+        g->gmmu->ReadBlock(swr_prog, code.data(), code.size());
+        bool hmma = false;
+        for (size_t k = 0; k + 16 <= code.size() && !hmma; k += 16) { u64 lo; std::memcpy(&lo, &code[k], 8); hmma = (lo & 0xFFF) == 0x23c; }
+        const int layer = hmma && swr_last_cs_images.empty() ? 1 : 0;
+        net_layer[swr_prog] = layer;
+        if (layer) logf_(1, "vulkan: compute program %llx = a network layer (tensor ops, no images): skipped from now on (SWR_EVK_SKIP_NET)\n", (unsigned long long)swr_prog);
+    }
     {   // (starfox) SWR_DLSS_JITTER_LOG=1, part 2: any compute whose c0 is >= 0x27c bytes (the DLSS prepass family in
         // Lichii's notes: colour handle +0x278, jitter +0x1b0/+0x1b4 in input pixels)
         static const bool jl = getenv("SWR_DLSS_JITTER_LOG") != nullptr; static int nb;
@@ -522,9 +560,15 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
             // stand-in's copy left horizontal black bars (the tester) - so it is off unless asked for:
             // SWR_EVK_UPSCALER=native (default) | fsr | bilinear | alt (texture_cache.h). Docked mode's native temporal
             // network is still broken (vertical stripes) either way
+            // (starfox 11-21 evening) default "auto": NVIDIA's driver -> fsr (the game's network shows dashes there, worst
+            // docked; cause still open, memory starfox-ndsr-dashes-2026-11-21), any other GPU -> native. Real DLSS replaces
+            // the fsr stand-in on NVIDIA later
             const char* up = getenv("SWR_EVK_UPSCALER");
-            off = getenv("SWR_NO_DLSS_STANDIN") != nullptr || !up || !strcmp(up, "native");
-            logf_(1, "vulkan: upscale: %s\n", off ? "the game's own pass" : up);
+            const bool nv = g->gpu->Renderer().GetDeviceVendor() == "Nvidia";
+            const bool autom = !up || !strcmp(up, "auto");
+            off = getenv("SWR_NO_DLSS_STANDIN") != nullptr || (up && !strcmp(up, "native")) || (autom && !nv);
+            if (!off && !getenv("SWR_EVK_FSR_SHARP")) Settings::values.fsr_sharpening_slider.SetValue(100);   // softer than Eden's 25 (the tester: fur pixelated)
+            logf_(1, "vulkan: upscale: %s%s\n", off ? "the game's own pass" : autom ? "fsr" : up, autom ? " (auto)" : "");
             const char* e = getenv("SWR_DLSS_SRC"); srcva = e ? strtoull(e, nullptr, 16) : 0x81311d2000ull;
             e = getenv("SWR_DLSS_DST"); const char* p = e ? e : "81226f1000,81118f1000";
             while (*p) { char* q; const u64 v = strtoull(p, &q, 16); if (q == p) break; dstvas.push_back(v); p = q; if (*p == ',') ++p; }
@@ -604,7 +648,8 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
                     extern unsigned long long swr_dlss_count; if (ok) { ++swr_dlss_count; goto dlss_done; }
                 }
             }
-            if (it->second) {
+            if (it->second && getenv("SWR_DLSS_SRC")) {   // fixed addresses only when asked for: after a network layer (no images)
+                // this copied an old frame into the output mid-frame (the black bars the tester saw with the stand-in)
                 static int nl; char said[160]; int sl = 0; said[0] = 0;
                 for (const u64 dstva : dstvas) {
                     const bool ok = g->gpu->Renderer().ReadRasterizer()->SwrBlitByAddress(srcva, dstva);
