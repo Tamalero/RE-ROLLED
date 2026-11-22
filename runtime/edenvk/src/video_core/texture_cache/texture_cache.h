@@ -846,7 +846,7 @@ bool TextureCache<P>::SwrBlitByAddress(GPUVAddr src_addr, GPUVAddr dst_addr) {
 template <class P>
 bool TextureCache<P>::SwrDlssByAddress(GPUVAddr color, GPUVAddr depth, GPUVAddr motion, GPUVAddr dst_addr, float jx,
                                        float jy, float mvx, float mvy, bool reset, u32 color_fmt, u32 depth_fmt,
-                                       u32 motion_fmt) {
+                                       u32 motion_fmt, u32 dst_fmt, u32 dst_w, u32 dst_h) {
     if constexpr (FRAMEBUFFER_BLITS) {
         return false;
     } else {
@@ -856,7 +856,7 @@ bool TextureCache<P>::SwrDlssByAddress(GPUVAddr color, GPUVAddr depth, GPUVAddr 
         // (as SwrBlitByAddress: the newest 2D image starting there; with fmt, only one of that format. Eden keeps several
         // images at one address (depth also seen as a colour format...): the newest of any format was sometimes the wrong
         // one, and DLSS went soft until it flipped back (the tester 11-21: "DLSS randomly triggers properly and it loses")
-        const auto pick = [&](GPUVAddr a, u32 fmt = 0) {
+        const auto pick = [&](GPUVAddr a, u32 fmt = 0, u32 w = 0, u32 h = 0) {
             ImageId best{};
             u64 best_tick = 0;
             bool found = false;
@@ -867,6 +867,9 @@ bool TextureCache<P>::SwrDlssByAddress(GPUVAddr color, GPUVAddr depth, GPUVAddr 
                 if (fmt && static_cast<u32>(im.info.format) != fmt) {
                     return;
                 }
+                if (w && (im.info.size.width != w || im.info.size.height != h)) {
+                    return;
+                }
                 if (!found || im.modification_tick > best_tick) {
                     best = id;
                     best_tick = im.modification_tick;
@@ -875,7 +878,18 @@ bool TextureCache<P>::SwrDlssByAddress(GPUVAddr color, GPUVAddr depth, GPUVAddr 
             });
             return best;
         };
-        const ImageId cid = pick(color, color_fmt), did = pick(depth, depth_fmt), mid = pick(motion, motion_fmt), oid = pick(dst_addr);
+        const ImageId cid = pick(color, color_fmt), did = pick(depth, depth_fmt), mid = pick(motion, motion_fmt), oid = pick(dst_addr, dst_fmt, dst_w, dst_h);
+        {   // (starfox) which output image, and how many images share its address: logged when it changes
+            static ImageId last_o{};
+            if (oid && oid != last_o) {
+                last_o = oid;
+                int n = 0;
+                ForEachImageInRegionGPU(gpu_memory->GetID(), dst_addr, 1, [&](ImageId, Image& im) { if (im.gpu_addr == dst_addr) ++n; });
+                const Image& o = slot_images[oid];
+                LOG_INFO(Render_Vulkan, "DLSS output image: {}x{} format {} ({} image(s) at that address)", o.info.size.width,
+                         o.info.size.height, static_cast<u32>(o.info.format), n);
+            }
+        }
         if (!cid || !did || !mid || !oid) {
             return false;
         }

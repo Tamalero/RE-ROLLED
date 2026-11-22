@@ -1280,9 +1280,11 @@ bool RasterizerVulkan::HasDrawTransformFeedback() {
 }
 
 bool RasterizerVulkan::SwrDlssByAddress(u64 color, u64 depth, u64 motion, u64 dst, float jx, float jy, float mvx,
-                                        float mvy, bool reset, u32 color_fmt, u32 depth_fmt, u32 motion_fmt) {
+                                        float mvy, bool reset, u32 color_fmt, u32 depth_fmt, u32 motion_fmt, u32 dst_fmt,
+                                        u32 dst_w, u32 dst_h) {
     std::scoped_lock lock{texture_cache.mutex};
-    return texture_cache.SwrDlssByAddress(color, depth, motion, dst, jx, jy, mvx, mvy, reset, color_fmt, depth_fmt, motion_fmt);
+    return texture_cache.SwrDlssByAddress(color, depth, motion, dst, jx, jy, mvx, mvy, reset, color_fmt, depth_fmt, motion_fmt,
+                                          dst_fmt, dst_w, dst_h);
 }
 
 bool RasterizerVulkan::SwrBlitByAddress(u64 src_addr, u64 dst_addr) {

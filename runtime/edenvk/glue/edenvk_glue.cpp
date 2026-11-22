@@ -674,8 +674,9 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
                 // the DLSS dispatch's own bindings: its biggest written image is the output, its biggest colour input
                 // smaller than that the frame (cutscenes render elsewhere than 81311d2000). SWR_DLSS_SRC set = fixed addresses
                 static const bool fixed = getenv("SWR_DLSS_SRC") != nullptr;
-                u64 asrc = 0, adst = 0, sa = 0, da = 0;
-                for (const auto& im : swr_last_cs_images) if ((im[3] >> 16) == 2 && im[1] * im[2] > da) { da = im[1] * im[2]; adst = im[0]; }
+                u64 asrc = 0, adst = 0, sa = 0, da = 0; u32 adst_w = 0, adst_h = 0, adst_f = 0;
+                for (const auto& im : swr_last_cs_images) if ((im[3] >> 16) == 2 && im[1] * im[2] > da) {
+                    da = im[1] * im[2]; adst = im[0]; adst_w = static_cast<u32>(im[1]); adst_h = static_cast<u32>(im[2]); adst_f = static_cast<u32>(im[3] & 0xFFFF); }
                 for (const auto& im : swr_last_cs_images) {
                     const u64 f = im[3] & 0xFFFF, a = im[1] * im[2];
                     const bool colour = f == 16 || f == 21 || f == 0 || f == 51 || f == 35;
@@ -701,7 +702,8 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
                     const bool reset = last + 4 < swr_present_count;
                     const bool ok = g->gpu->Renderer().ReadRasterizer()->SwrDlssByAddress(asrc, swr_dlss_in.depth, swr_dlss_in.motion, adst,
                         swr_dlss_in.jx * jsx, swr_dlss_in.jy * jsy, swr_dlss_in.mvx * mvx, swr_dlss_in.mvy * mvy, reset,
-                        51u /* A8B8G8R8_SRGB */, 111u /* D32_FLOAT_S8_UINT */, 46u /* R16G16_FLOAT */);
+                        51u /* A8B8G8R8_SRGB */, 111u /* D32_FLOAT_S8_UINT */, 46u /* R16G16_FLOAT */,
+                        adst_f, adst_w, adst_h);   // (the output exactly as the dispatch binds it)
                     if (!ok) ++fb_img;
                     static int nd; if (nd < 4) { nd++; logf_(1, "vulkan: DLSS %llx -> %llx (depth %llx motion %llx): %s\n", (unsigned long long)asrc,
                         (unsigned long long)adst, (unsigned long long)swr_dlss_in.depth, (unsigned long long)swr_dlss_in.motion, ok ? "recorded" : "an image is missing"); }

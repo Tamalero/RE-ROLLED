@@ -1,3 +1,5 @@
+#include <array>
+#include <unordered_map>
 #include <atomic>
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -97,6 +99,18 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     const u32 scaled_width = texture_info ? texture_info->scaled_width : texture_width;
     const u32 scaled_height = texture_info ? texture_info->scaled_height : texture_height;
     const bool use_accelerated = texture_info.has_value();
+    {   // (starfox) the presented image's size (and the window's) whenever it changes: a soft run with 2x-blocky subtitles
+        // would show a half-size image here (the tester 11-21)
+        // (per layer: the window's and Eden's 1280x720 applet-capture composite each keep their own)
+        static std::unordered_map<const void*, std::array<u32, 6>> last;
+        const std::array<u32, 6> now{texture_width, texture_height, scaled_width, scaled_height, layout.width, layout.height};
+        if (auto& l = last[this]; l != now) {
+            l = now;
+            LOG_INFO(Render_Vulkan, "present image {:#x}: {}x{} (scaled {}x{}, {}) into a {}x{} window", framebuffer.address + framebuffer.offset,
+                     texture_width, texture_height, scaled_width, scaled_height, use_accelerated ? "rendered" : "guest memory",
+                     layout.width, layout.height);
+        }
+    }
     const bool is_applet =
         (framebuffer.layer_stack_mask & Service::Nvnflinger::LayerStackBit(
                                             Service::Nvnflinger::LayerStackId::Recording)) == 0;
