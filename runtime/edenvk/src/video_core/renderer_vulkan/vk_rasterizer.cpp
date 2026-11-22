@@ -446,6 +446,24 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
                     std::fprintf(stderr, " | %sc%u[%x]=%08x(%g)", st ? "" : "v", b, o, v, f);
                 }
             }
+            {   // (starfox 11-21, debug) SWR_EVK_TRACE_CBDUMP=<rt0 hex gva>: for traced draws into that colour target, every
+                // fragment AND vertex constant buffer as floats (first 0x400 bytes each): find the motion pass's
+                // current/previous camera matrices (the Venom-descent DLSS boxes: motion offset by +0.17)
+                static const u64 cbd_rt = [] { const char* e = std::getenv("SWR_EVK_TRACE_CBDUMP"); return e ? std::strtoull(e, nullptr, 16) : 0ull; }();
+                if (cbd_rt && maxwell3d->regs.rt[0].Address() == cbd_rt) {
+                    for (const u32 st : {0u, 4u}) {
+                        const auto& cbs = maxwell3d->state.shader_stages[st].const_buffers;
+                        for (u32 k = 0; k < cbs.size(); ++k) {
+                            if (!cbs[k].enabled || !cbs[k].size) continue;
+                            const u32 n = std::min<u32>(cbs[k].size, 0x400) / 4;
+                            std::vector<float> f(n); gpu_memory->ReadBlockUnsafe(cbs[k].address, f.data(), n * 4);
+                            std::string line; char t[32];
+                            for (u32 i = 0; i < n; ++i) { std::snprintf(t, sizeof t, "%s%.6g", i % 4 ? " " : (i ? " | " : ""), f[i]); line += t; }
+                            std::fprintf(stderr, "T cbdump %s c%u %llx/%x: %s\n", st ? "fs" : "vs", k, (unsigned long long)cbs[k].address, cbs[k].size, line.c_str());
+                        }
+                    }
+                }
+            }
             {   // fragment-stage constant buffers (index:address/size) and the first words of c9/c10 (light lists)
                 const auto& cbs = maxwell3d->state.shader_stages[4].const_buffers;
                 std::fprintf(stderr, " | fcb");
