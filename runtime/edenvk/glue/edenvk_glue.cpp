@@ -50,6 +50,7 @@ unsigned long long swr_present_count;   // (starfox) presents so far
 int swr_trace_on;   // (starfox) SWR_EVK_TRACE=N[,M...]: trace every operation of the frame that ends at present N
 std::vector<std::array<u64, 4>> swr_last_gfx_images;   // vk_graphics_pipeline.cpp: the last draw's images (tracing)
 int swr_blit_plain;   // (starfox) texture_cache.h SwrBlitByAddress: plain blit while set
+extern "C" { int swr_evk_shot_req; }   // (starfox) F3 (backend): this present's picture to evk_mark_<present>.ppm
 struct SwrDlssIn { u64 color, depth, motion; float jx, jy, mvx, mvy; unsigned long long present; bool fresh; };
 static SwrDlssIn swr_dlss_in{0, 0, 0, 0, 0, 0, 0, ~0ull, false};   // (starfox) the docked prepass's DLSS inputs (edenvk_compute)
 namespace Vulkan { extern std::atomic<bool> swr_dlss_failed; }   // vk_texture_cache.cpp: NGX refused or failed
@@ -922,9 +923,12 @@ void edenvk_present(u64 addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 
         }
         static int rfrom = -1, rto = 1 << 30;   // SWR_EVK_SHOT_RANGE=from-to: SHOT_EVERY only inside that present range
         if (rfrom < 0) { rfrom = 0; if (const char* r = getenv("SWR_EVK_SHOT_RANGE")) std::sscanf(r, "%d-%d", &rfrom, &rto); }
-        if ((want >= 0 && n == want) || (every > 0 && n % every == 0 && n >= rfrom && n <= rto)) {
+        const bool mark = swr_evk_shot_req != 0;
+        if (mark || (want >= 0 && n == want) || (every > 0 && n % every == 0 && n >= rfrom && n <= rto)) {
+            swr_evk_shot_req = 0;
             static char name[64];
-            if (every > 0) std::snprintf(name, sizeof name, "evk_shot_%05d.ppm", n); else std::snprintf(name, sizeof name, "evk_shot.ppm");
+            if (mark) std::snprintf(name, sizeof name, "evk_mark_%05d.ppm", n);
+            else if (every > 0) std::snprintf(name, sizeof name, "evk_shot_%05d.ppm", n); else std::snprintf(name, sizeof name, "evk_shot.ppm");
             static std::vector<u8> px;
             const auto lay = getenv("SWR_EVK_SHOT_FULL") ? Layout::DefaultFrameLayout(w, h) : g->window->GetFramebufferLayout();
             px.assign(static_cast<size_t>(lay.width) * lay.height * 4, 0);

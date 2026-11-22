@@ -267,6 +267,9 @@ void video_poll(void){
 void frontend_frame(void){
   extern u64 gpu_gl_screenshot(const char* path);
   if(g_shot_req){ g_shot_req=0; char p[300]; time_t now=time(NULL); struct tm t; localtime_r(&now,&t); plat_mkdir("captures");
+    { /* (starfox) F3 also marks the log (fullscreen hides the title's frame number) and asks Eden for a screenshot */
+      extern int swr_evk_shot_req; swr_evk_shot_req=1;
+      LOG("mark: F3 at frame %d (%.1f s)\n",g_frames,(double)(plat_ns()-g_start)/1e9); }
     snprintf(p,sizeof p,"captures/screenshot_%04d%02d%02d_%02d%02d%02d",t.tm_year+1900,t.tm_mon+1,t.tm_mday,t.tm_hour,t.tm_min,t.tm_sec); gpu_gl_screenshot(p); }
   u64 el=plat_ns()-g_start;
   if((g_maxframes>=0 && g_frames>=g_maxframes) || (g_seconds && el>=(u64)g_seconds*1000000000ull)){
