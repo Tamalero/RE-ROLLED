@@ -146,6 +146,13 @@ public:
     bool SwrDlss(Image& dst, Image& color, ImageView& color_view, Image& depth, ImageView& depth_view, Image& motion,
                  ImageView& motion_view, float jx, float jy, float mvx, float mvy, bool reset);
     VkImage SwrRawStage(const Image& dst, VkExtent2D ext);
+    /// (starfox) DLSS's colour as the prepass saw it: the resolve draw writes the same image again before the upscale
+    bool SwrDlssSnap(Image& color);
+    vk::Image swr_dlss_snap;
+    vk::ImageView swr_dlss_snap_view;
+    VkExtent2D swr_dlss_snap_extent{};
+    VkFormat swr_dlss_snap_format{};
+    bool swr_dlss_snap_valid{};
     std::shared_ptr<class FSR> swr_fsr;
     VkExtent2D swr_fsr_extent{};
     size_t swr_fsr_index{};

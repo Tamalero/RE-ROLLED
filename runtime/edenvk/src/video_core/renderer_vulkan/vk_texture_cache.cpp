@@ -1350,6 +1350,55 @@ bool TextureCacheRuntime::SwrFsrBlit(Image& dst, Image& src, ImageView& src_view
 
 std::atomic<bool> swr_dlss_failed{false};   // (starfox) NGX refused or an evaluation failed: the glue goes back to FSR
 
+bool TextureCacheRuntime::SwrDlssSnap(Image& color) {
+    // (starfox 11-21) The docked frame: scene -> prepass (reads the colour) -> network -> a resolve draw that writes the
+    // SAME colour image -> the game's upscale (where DLSS runs). So DLSS read the resolve's output, not the frame its
+    // jitter belongs to; with the network skipped that output came from one of three rotating history buffers, in or out
+    // of step by timing: DLSS sharp in some stretches, 1080p-blocky in others (the tester). Copy the colour at the prepass
+    if (!SwrNgxWanted() || swr_dlss_failed.load()) return false;
+    const VkExtent2D ext{color.info.size.width, color.info.size.height};
+    const VkFormat f = MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, true, color.info.format).format;
+    if (!swr_dlss_snap || swr_dlss_snap_extent.width != ext.width || swr_dlss_snap_extent.height != ext.height || swr_dlss_snap_format != f) {
+        scheduler.Finish();
+        const VkImageCreateInfo ci{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = nullptr, .flags = 0, .imageType = VK_IMAGE_TYPE_2D,
+            .format = f, .extent = {ext.width, ext.height, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .queueFamilyIndexCount = 0, .pQueueFamilyIndices = nullptr,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        swr_dlss_snap = memory_allocator.CreateImage(ci);
+        swr_dlss_snap_view = CreateWrappedImageView(device, swr_dlss_snap, f);
+        swr_dlss_snap_extent = ext;
+        swr_dlss_snap_format = f;
+        LOG_INFO(Render_Vulkan, "DLSS colour snapshot at the prepass: {}x{} format {}", ext.width, ext.height, static_cast<u32>(color.info.format));
+    }
+    const VkImage src = color.Handle(), dsti = *swr_dlss_snap;
+    const bool first = !swr_dlss_snap_valid;
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([src, dsti, ext](vk::CommandBuffer cmdbuf) {
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        const auto barrier = [&](VkImage img, VkAccessFlags sa, VkAccessFlags da, VkImageLayout old_layout) {
+            return VkImageMemoryBarrier{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr, .srcAccessMask = sa,
+                                        .dstAccessMask = da, .oldLayout = old_layout, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .image = img, .subresourceRange = range};
+        };
+        const std::array pre{barrier(src, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL),
+                             barrier(dsti, VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED)};
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, {}, {}, pre);
+        const VkImageCopy copy{.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffset = {0, 0, 0},
+                               .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffset = {0, 0, 0},
+                               .extent = {ext.width, ext.height, 1}};
+        cmdbuf.CopyImage(src, VK_IMAGE_LAYOUT_GENERAL, dsti, VK_IMAGE_LAYOUT_GENERAL, copy);
+        const std::array post{barrier(src, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL),
+                              barrier(dsti, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT, VK_IMAGE_LAYOUT_GENERAL)};
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, {}, {}, post);
+    });
+    (void)first;
+    swr_dlss_snap_valid = true;
+    return true;
+}
+
 bool TextureCacheRuntime::SwrDlss(Image& dst, Image& color, ImageView& color_view, Image& depth, ImageView& depth_view,
                                   Image& motion, ImageView& motion_view, float jx, float jy, float mvx, float mvy, bool reset) {
     if (!SwrNgxWanted() || swr_dlss_failed.load()) return false;
@@ -1366,7 +1415,15 @@ bool TextureCacheRuntime::SwrDlss(Image& dst, Image& color, ImageView& color_vie
     const auto img = [&](Image& i, ImageView& v, VkImageAspectFlags aspect) {
         return SwrNgxImage{i.Handle(), v.Handle(Shader::TextureType::Color2D), fmt(v.format), i.info.size.width, i.info.size.height, aspect};
     };
-    const SwrNgxImage ci = img(color, color_view, VK_IMAGE_ASPECT_COLOR_BIT);
+    SwrNgxImage ci = img(color, color_view, VK_IMAGE_ASPECT_COLOR_BIT);
+    {   // the prepass's copy of the colour (SwrDlssSnap), once, when it is this frame's size
+        static int ns;
+        if (swr_dlss_snap_valid && swr_dlss_snap_extent.width == color.info.size.width && swr_dlss_snap_extent.height == color.info.size.height) {
+            ci = SwrNgxImage{*swr_dlss_snap, *swr_dlss_snap_view, swr_dlss_snap_format, swr_dlss_snap_extent.width, swr_dlss_snap_extent.height, VK_IMAGE_ASPECT_COLOR_BIT};
+            if (ns < 2) { ns++; LOG_INFO(Render_Vulkan, "DLSS reads the prepass's colour snapshot"); }
+        } else if (ns < 4) { ns++; LOG_INFO(Render_Vulkan, "DLSS: no colour snapshot this frame, reading the live colour"); }
+        swr_dlss_snap_valid = false;
+    }
     const SwrNgxImage di = img(depth, depth_view, VK_IMAGE_ASPECT_DEPTH_BIT);
     const SwrNgxImage mi = img(motion, motion_view, VK_IMAGE_ASPECT_COLOR_BIT);
     const SwrNgxImage oi{*swr_dlss_out, *swr_dlss_view, VK_FORMAT_R16G16B16A16_SFLOAT, out.width, out.height, VK_IMAGE_ASPECT_COLOR_BIT};

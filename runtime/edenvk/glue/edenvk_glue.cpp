@@ -464,27 +464,44 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
     // The network's result is what the frame's resolve draw reads (the prepass's RGBA16F output). Skipped, that image
     // gets the scene colour instead: at the first skipped layer of a frame, blit the prepass's colour input (its first
     // 1920x1080-class sampled texture) into its same-size RGBA16F output
+    // (11-21 night) Once per PREPASS, not once per present: a frame whose network ran with no present since the last one
+    // got no blit, so its resolve post-processed a stale frame. And into EVERY same-size RGBA16F output of the prepass (it
+    // rotates three of them; the last one in binding order was not always the one the resolve reads). Either left DLSS a
+    // colour that did not match its jitter/motion: 1080p-blocky stretches (the tester). SWR_EVK_NET_BLIT_OLD=1 = the old rule
     static std::vector<std::array<u64, 4>> prev_images;
     static unsigned long long net_blit_present = ~0ull;
+    static bool net_blit_due;
+    static std::vector<std::array<u64, 4>> prepass_images;   // that prepass's images (other dispatches may come in between)
+    static const bool blit_old = getenv("SWR_EVK_NET_BLIT_OLD") != nullptr;
     if (skip_net) {
         auto it = net_layer.find(swr_prog);
         if (it != net_layer.end() && it->second == 1) {
             extern unsigned long long swr_present_count;
-            if (net_blit_present != swr_present_count && !prev_images.empty()) {
-                net_blit_present = swr_present_count;
-                u64 src = 0, dst = 0, sw = 0, sh = 0;
-                for (const auto& im : prev_images) if ((im[3] >> 16) == 0 && !src && im[1] >= 640) { src = im[0]; sw = im[1]; sh = im[2]; }
-                for (const auto& im : prev_images) if ((im[3] >> 16) == 2 && (im[3] & 0xFFFF) == 16 && im[1] == sw && im[2] == sh) dst = im[0];
-                swr_blit_plain = 1;
-                const bool ok = src && dst && g->gpu->Renderer().ReadRasterizer()->SwrBlitByAddress(src, dst);
-                swr_blit_plain = 0;
-                static int nl; if (nl < 4) { nl++; logf_(1, "vulkan: network skipped: scene %llx -> network output %llx: %s\n", (unsigned long long)src, (unsigned long long)dst, ok ? "copied" : "not found"); }
+            const bool due = blit_old ? net_blit_present != swr_present_count : net_blit_due;
+            if (due && !prev_images.empty()) {
+                net_blit_present = swr_present_count; net_blit_due = false;
+                const auto& prev_images_ = blit_old ? prev_images : prepass_images;
+                u64 src = 0, sw = 0, sh = 0; int nd = 0, nok = 0; u64 dst = 0;
+                for (const auto& im : prev_images_) if ((im[3] >> 16) == 0 && !src && im[1] >= 640) { src = im[0]; sw = im[1]; sh = im[2]; }
+                for (const auto& im : prev_images_) if ((im[3] >> 16) == 2 && (im[3] & 0xFFFF) == 16 && im[1] == sw && im[2] == sh) {
+                    if (blit_old) { dst = im[0]; continue; }
+                    ++nd; swr_blit_plain = 1;
+                    nok += src && g->gpu->Renderer().ReadRasterizer()->SwrBlitByAddress(src, im[0]);
+                    swr_blit_plain = 0; dst = im[0];
+                }
+                if (blit_old) { swr_blit_plain = 1; nd = 1; nok = src && dst && g->gpu->Renderer().ReadRasterizer()->SwrBlitByAddress(src, dst); swr_blit_plain = 0; }
+                static int nl; if (nl < 4) { nl++; logf_(1, "vulkan: network skipped: scene %llx -> %d network output(s) (last %llx): %d copied\n", (unsigned long long)src, nd, (unsigned long long)dst, nok); }
             }
             return;
         }
     }
     kc.SwrLaunch(q);
-    if (skip_net) prev_images = swr_last_cs_images;
+    if (skip_net) {
+        prev_images = swr_last_cs_images;
+        bool col = false, out16 = false;   // a prepass (sampled colour + RGBA16F output): its network blit is due
+        for (const auto& im : prev_images) { const u64 k = im[3] >> 16, f = im[3] & 0xFFFF; col |= k == 0 && im[1] >= 640; out16 |= k == 2 && f == 16; }
+        if (col && out16) { net_blit_due = true; prepass_images = prev_images; }
+    }
     {   // (starfox) DLSS's inputs: the docked prepass samples the scene colour (A8B8G8R8_SRGB), its depth (D32_FLOAT_S8_UINT)
         // and motion (R16G16_FLOAT) and writes RGBA16F; its c0+0x1b0/0x1b4 is the frame's jitter (render pixels, Lichii).
         // Kept for the game's upscale dispatch later in the same frame (memory starfox-dlss-plan-2026-11-21)
@@ -506,6 +523,12 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
             std::memcpy(&px, &w[0x1e0 / 4], 4); std::memcpy(&py, &w[0x1e4 / 4], 4);
             extern unsigned long long swr_present_count;
             swr_dlss_in = {col, dep, mot, jx, jy, sx, sy, swr_present_count, true};   // (sx, sy: -960, 540 docked: clip-space deltas -> pixels)
+            {   // the colour as the prepass reads it, for DLSS: the resolve draw overwrites this image before the upscale
+                // SWR_DLSS_SNAP=1 (test only): the copy is BEFORE the resolve's post-processing (exposure, grading): too dark
+                static const bool snap = [] { const char* e = getenv("SWR_DLSS_SNAP"); const char* u = getenv("SWR_EVK_UPSCALER");
+                    return (e && *e == '1') && SwrNgxWanted() && !(u && (!strcmp(u, "fsr") || !strcmp(u, "native") || !strcmp(u, "bilinear"))); }();
+                if (snap) g->gpu->Renderer().ReadRasterizer()->SwrDlssByAddress(col, 0, 0, 0, 0, 0, 0, 0, false, 51u);
+            }
             static int nl; if (nl < 12) { nl++; logf_(1, "vulkan: DLSS inputs: colour %llx depth %llx motion %llx jitter %.4f %.4f (c0+1a0 %.6f %.6f, mv scale c0+198 %.6f %.6f, c0+1e0 %.6f %.6f) present %llu\n",
                 (unsigned long long)col, (unsigned long long)dep, (unsigned long long)mot, jx, jy, ax, ay, sx, sy, px, py, swr_present_count); }
         }

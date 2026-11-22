@@ -878,6 +878,12 @@ bool TextureCache<P>::SwrDlssByAddress(GPUVAddr color, GPUVAddr depth, GPUVAddr 
             });
             return best;
         };
+        if (!dst_addr) {   // (starfox) dst 0 = only snapshot the colour now (at the prepass), for the DLSS call later
+            const ImageId sid = pick(color, color_fmt);
+            if (!sid) return false;
+            PrepareImage(sid, false, false);
+            return runtime.SwrDlssSnap(slot_images[sid]);
+        }
         const ImageId cid = pick(color, color_fmt), did = pick(depth, depth_fmt), mid = pick(motion, motion_fmt), oid = pick(dst_addr, dst_fmt, dst_w, dst_h);
         {   // (starfox) which output image, and how many images share its address: logged when it changes
             static ImageId last_o{};
