@@ -50,6 +50,7 @@ unsigned long long swr_present_count;   // (starfox) presents so far
 int swr_trace_on;   // (starfox) SWR_EVK_TRACE=N[,M...]: trace every operation of the frame that ends at present N
 std::vector<std::array<u64, 4>> swr_last_gfx_images;   // vk_graphics_pipeline.cpp: the last draw's images (tracing)
 int swr_blit_plain;   // (starfox) texture_cache.h SwrBlitByAddress: plain blit while set
+static int swr_trace_next;   // (starfox) F3: trace the frame after the marked one
 extern "C" { int swr_evk_shot_req; }   // (starfox) F3 (backend): this present's picture to evk_mark_<present>.ppm
 struct SwrDlssIn { u64 color, depth, motion; float jx, jy, mvx, mvy; unsigned long long present; bool fresh; };
 static SwrDlssIn swr_dlss_in{0, 0, 0, 0, 0, 0, 0, ~0ull, false};   // (starfox) the docked prepass's DLSS inputs (edenvk_compute)
@@ -926,6 +927,7 @@ void edenvk_present(u64 addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 
         static int rfrom = -1, rto = 1 << 30;   // SWR_EVK_SHOT_RANGE=from-to: SHOT_EVERY only inside that present range
         if (rfrom < 0) { rfrom = 0; if (const char* r = getenv("SWR_EVK_SHOT_RANGE")) std::sscanf(r, "%d-%d", &rfrom, &rto); }
         const bool mark = swr_evk_shot_req != 0;
+        if (mark) swr_trace_next = 1;   // F3 also traces the next frame (which textures the UI draws read)
         if (mark || (want >= 0 && n == want) || (every > 0 && n % every == 0 && n >= rfrom && n <= rto)) {
             swr_evk_shot_req = 0;
             static char name[64];
@@ -953,6 +955,7 @@ void edenvk_present(u64 addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 
             if (!init) { init = 1; if (const char* e = getenv("SWR_EVK_TRACE")) { const char* q = e; while (*q) { char* r; const unsigned long long v = strtoull(q, &r, 10); if (r == q) break; at.push_back(v); q = r; if (*q == ',') ++q; } } }
             if (swr_trace_on) { std::fprintf(stderr, "T === end of traced frame (present %llu: %llx %ux%u fmt %u)\n", swr_present_count, (unsigned long long)addr, w, h, fmt); swr_trace_on = 0; }
             for (const auto v : at) if (v == swr_present_count + 1) { swr_trace_on = 1; std::fprintf(stderr, "T === trace of the frame ending at present %llu\n", v); }
+            if (swr_trace_next) { swr_trace_next = 0; swr_trace_on = 1; std::fprintf(stderr, "T === trace of the frame ending at present %llu (F3)\n", swr_present_count + 1); }
         }
         if (++np % 120 == 0 && getenv("SWR_EVK_DLSS_STATS")) { logf_(0, "edenvk: %llu DLSS stand-in copies in the last 120 presents\n", swr_dlss_count - last); last = swr_dlss_count; }
     }
