@@ -316,7 +316,9 @@ static void win_thread(void* arg){ (void)arg;
 }
 
 void video_init(const char* title){
-  snprintf(g_title,sizeof g_title,"%s - SwitchRecomp [%s]  (F1 help)",title,g_opt_docked? "DOCKED" : "HANDHELD");
+  { extern char g_opt_brand[64];   /* (starfox) brand= (RE-ROLLED): first in the title; the SwitchRecomp credit stays (NOTICE.txt) */
+    if(g_opt_brand[0]) snprintf(g_title,sizeof g_title,"%s - %s [%s]  (F1 help)  -  SwitchRecomp by MZ Labs",g_opt_brand,title,g_opt_docked? "DOCKED" : "HANDHELD");
+    else snprintf(g_title,sizeof g_title,"%s - SwitchRecomp [%s]  (F1 help)",title,g_opt_docked? "DOCKED" : "HANDHELD"); }
   { /* (starfox) window_size: native = the game's output 1:1 (the tester), else WxH; default 1280x720 */
     int w=0, h=0;
     if(!strcmp(g_winsize,"native")){ w= g_opt_docked? 3840 : 1920; h= g_opt_docked? 2160 : 1080; }

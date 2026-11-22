@@ -26,6 +26,7 @@ volatile int g_quit;
 int g_frames;
 int g_opt_diag=0;
 char g_swr_upscale[24];   /* (starfox) the upscaler in use, for the window title (set by the Eden glue) */
+char g_opt_brand[64], g_opt_splash[512];   /* (starfox) brand= / splash_image= ini options (RE-ROLLED) */
 int g_opt_docked=0, g_opt_lang=1, g_opt_res=1, g_opt_fps=1, g_opt_vsync=0, g_opt_drs=0;
 float g_opt_resf=1.0f; int g_opt_shadows=1; int g_opt_cmp_low=1; int g_opt_shader_thread=1; int g_opt_drv_excl=-1; int g_opt_shader_proc=-1; u32 g_loop_limit=16384; int g_opt_resdyn=0; int g_opt_prof=0; float g_opt_resmin=0.6f;
 static char g_hints_path[1200];
@@ -218,6 +219,8 @@ static const char* ini_get(const char* k, const char* def){ for(int i=0;i<g_ini_
 static void ini_apply(const char* k, const char* v){
     if(!strcmp(k,"docked")) g_opt_docked=atoi(v);
     else if(!strcmp(k,"language")) g_opt_lang=atoi(v);
+    else if(!strcmp(k,"brand")){ extern char g_opt_brand[64]; snprintf(g_opt_brand,sizeof g_opt_brand,"%s",v); }
+    else if(!strcmp(k,"splash_image")){ extern char g_opt_splash[512]; snprintf(g_opt_splash,sizeof g_opt_splash,"%s",v); }
     else if(!strcmp(k,"keyboard_text")){ extern char g_opt_swkbd[64]; snprintf(g_opt_swkbd,sizeof g_opt_swkbd,"%s",v); }
     else if(!strcmp(k,"log")) g_verbose=atoi(v);
     else if(!strcmp(k,"diag")) g_opt_diag=atoi(v);
@@ -270,6 +273,8 @@ static const IniOpt INI_DISPLAY[]={
   {"fullscreen","1","1 = start in fullscreen (F11 or Alt+Enter toggles it in game)"},
   {"window_size","1280x720","The window's size when not fullscreen: WIDTHxHEIGHT, or native = the game's own output,\n;   1:1 (1920x1080 handheld, 3840x2160 docked)"},
   {"language","1","Game language: 0 Japanese, 1 English (US), 2 French, 3 German, 4 Italian, 5 Spanish,\n;   6 Chinese, 7 Korean, 8 Dutch, 9 Portuguese, 10 Russian, 11 Taiwanese, 12 English (UK),\n;   13 French (Canada), 14 Spanish (Latin America)"},
+  {"brand","","A project name shown first in the window title (the SwitchRecomp by MZ Labs credit stays); empty = none"},
+  {"splash_image","","A picture (binary PPM, P6) shown for a moment after the SwitchRECOMP startup screen; empty = none"},
   {"keyboard_text","Player","What the on-screen keyboard answers when a game asks you to type something (names...)"},
   {NULL,NULL,NULL}};
 

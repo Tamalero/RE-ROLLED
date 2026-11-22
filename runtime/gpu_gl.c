@@ -3834,6 +3834,43 @@ static void splash_play(double secs){
   if(a) glDeleteShader(a); if(b) glDeleteShader(b); if(pr) glDeleteProgram(pr);
   glDeleteTextures(1,&tex); glUseProgram(0); state_dirty(); mb_reset(); }
 
+/* (starfox) splash_image= (RE-ROLLED): a project's own picture, shown AFTER the SwitchRECOMP startup screen above (which
+   stays first and unchanged, NOTICE.txt). Binary PPM (P6, 8-bit RGB), letterboxed on black, fades in, holds, fades out */
+static u8* ppm_load(const char* path, int* w, int* h){
+  FILE* f=fopen(path,"rb"); if(!f) return NULL; int mx=0; char m[3]={0};
+  if(fscanf(f,"%2s %d %d %d",m,w,h,&mx)!=4 || strcmp(m,"P6") || *w<=0 || *h<=0 || *w>8192 || *h>8192 || mx!=255){ fclose(f); return NULL; }
+  fgetc(f); size_t n=(size_t)*w**h*3; u8* px=malloc(n); if(px && fread(px,1,n,f)!=n){ free(px); px=NULL; } fclose(f); return px; }
+static void brand_splash_play(const char* path, double secs){
+  int iw=0, ih=0; u8* px=ppm_load(path,&iw,&ih); if(!px){ WARN("splash_image: can't read %s (binary PPM, P6, 8-bit)\n",path); return; }
+  int ww=0, wh=0; backend_window_size(&ww,&wh); if(ww<=0 || wh<=0){ free(px); return; }
+  GLuint tex=0; glGenTextures(1,&tex); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,tex); glTexStorage2D(GL_TEXTURE_2D,1,GL_RGB8,iw,ih);
+  glPixelStorei(GL_UNPACK_ALIGNMENT,1); glPixelStorei(GL_UNPACK_ROW_LENGTH,0); glTexSubImage2D(GL_TEXTURE_2D,0,0,0,iw,ih,GL_RGB,GL_UNSIGNED_BYTE,px); free(px);
+  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+  static const char* vs="#version 430 core\nout vec2 uv; void main(){ vec2 p=vec2(float(gl_VertexID&1)*2.0-1.0,float(gl_VertexID>>1)*2.0-1.0);"
+    " uv=vec2(p.x*0.5+0.5,0.5-p.y*0.5); gl_Position=vec4(p,0.0,1.0); }";
+  static const char* fs="#version 430 core\nuniform float a; layout(binding=0) uniform sampler2D t; in vec2 uv; out vec4 o;"
+    " void main(){ o=vec4(texture(t,uv).rgb*a,1.0); }";
+  GLuint a=compile(GL_VERTEX_SHADER,vs,NULL,0), b=compile(GL_FRAGMENT_SHADER,fs,NULL,0), pr= a&&b? link2(a,b,0) : 0;
+  if(pr){ GLint la=glGetUniformLocation(pr,"a");
+    double fin=0.2*secs, fout=0.75*secs; u64 t0=plat_ns(), next=t0;
+    for(;;){ double t=(double)(plat_ns()-t0)/1e9; if(t>=secs) break;
+      double al= t<fin? t/fin : t>fout? 1.0-(t-fout)/(secs-fout) : 1.0; al=al*al*(3.0-2.0*al);
+      backend_window_size(&ww,&wh);
+      glBindFramebuffer(GL_FRAMEBUFFER,0); glDisable(GL_SCISSOR_TEST); glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST); glDisable(GL_CULL_FACE);
+      glDisable(GL_FRAMEBUFFER_SRGB); glColorMaski(0,1,1,1,1);
+      glViewport(0,0,ww,wh); glClearColor(0,0,0,1); glClear(GL_COLOR_BUFFER_BIT);
+      int dw=ww, dh=(int)((long long)ww*ih/iw); if(dh>wh){ dh=wh; dw=(int)((long long)wh*iw/ih); }
+      glViewport((ww-dw)/2,(wh-dh)/2,dw,dh);
+      glUseProgram(pr); glUniform1f(la,(float)al);
+      glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,tex); glBindSampler(0,0);
+      glBindVertexArray(g_scratch_vao); glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+      screen_swap();
+      next+=16666667ull; u64 now=plat_ns(); if(next>now) plat_sleep_ns((i64)(next-now)); else next=now; }
+    glBindFramebuffer(GL_FRAMEBUFFER,0); glViewport(0,0,ww,wh); glClearColor(0,0,0,1); glClear(GL_COLOR_BUFFER_BIT); screen_swap(); }
+  if(a) glDeleteShader(a); if(b) glDeleteShader(b); if(pr) glDeleteProgram(pr);
+  glDeleteTextures(1,&tex); glUseProgram(0); state_dirty(); mb_reset(); }
+
 /* SWR_GPU_PROF=1: where the GPU thread spends its time. a helper thread stops it ~1000 times a second, notes its pc
    and writes the busiest addresses to gpu_profile.txt every 10 s (module + offset, the runtime's go through its
    symbols with nm). the waits show up too, as the driver or the C library */
@@ -3912,6 +3949,7 @@ static void gpu_thread(void* arg){ t_gpu_thread=1;
   g_gl=1; g_gl_ready=1;
   { extern void (*g_sub_done)(u32,u32); g_sub_done=sub_done; }
   splash_play(1.0);
+  { extern char g_opt_splash[512]; if(g_opt_splash[0]) brand_splash_play(g_opt_splash,2.0); }   /* after the startup screen, never instead */
   { /* renderer=vulkan: Eden's Vulkan renderer takes the window; OpenGL stays set up and is used if it can't start */
     extern int g_edenvk_want, g_edenvk_on; extern int edenvk_start(int,void*,void*,u32,u32); extern int backend_vk_window(void**,void**,int*,int*);
     extern void gmmu_replay(void (*)(u64,u64,u64)); extern void edenvk_map(u64,u64,u64);
