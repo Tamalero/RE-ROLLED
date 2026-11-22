@@ -845,19 +845,26 @@ bool TextureCache<P>::SwrBlitByAddress(GPUVAddr src_addr, GPUVAddr dst_addr) {
 
 template <class P>
 bool TextureCache<P>::SwrDlssByAddress(GPUVAddr color, GPUVAddr depth, GPUVAddr motion, GPUVAddr dst_addr, float jx,
-                                       float jy, float mvx, float mvy, bool reset) {
+                                       float jy, float mvx, float mvy, bool reset, u32 color_fmt, u32 depth_fmt,
+                                       u32 motion_fmt) {
     if constexpr (FRAMEBUFFER_BLITS) {
         return false;
     } else {
         if (!gpu_memory) {
             return false;
         }
-        const auto pick = [&](GPUVAddr a) {   // (as SwrBlitByAddress: the newest 2D image starting there)
+        // (as SwrBlitByAddress: the newest 2D image starting there; with fmt, only one of that format. Eden keeps several
+        // images at one address (depth also seen as a colour format...): the newest of any format was sometimes the wrong
+        // one, and DLSS went soft until it flipped back (the tester 11-21: "DLSS randomly triggers properly and it loses")
+        const auto pick = [&](GPUVAddr a, u32 fmt = 0) {
             ImageId best{};
             u64 best_tick = 0;
             bool found = false;
             ForEachImageInRegionGPU(gpu_memory->GetID(), a, 1, [&](ImageId id, Image& im) {
                 if (im.gpu_addr != a || im.info.num_samples != 1 || im.info.type != ImageType::e2D) {
+                    return;
+                }
+                if (fmt && static_cast<u32>(im.info.format) != fmt) {
                     return;
                 }
                 if (!found || im.modification_tick > best_tick) {
@@ -868,7 +875,7 @@ bool TextureCache<P>::SwrDlssByAddress(GPUVAddr color, GPUVAddr depth, GPUVAddr 
             });
             return best;
         };
-        const ImageId cid = pick(color), did = pick(depth), mid = pick(motion), oid = pick(dst_addr);
+        const ImageId cid = pick(color, color_fmt), did = pick(depth, depth_fmt), mid = pick(motion, motion_fmt), oid = pick(dst_addr);
         if (!cid || !did || !mid || !oid) {
             return false;
         }

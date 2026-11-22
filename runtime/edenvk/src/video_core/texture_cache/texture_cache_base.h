@@ -219,7 +219,7 @@ public:
     bool SwrBlitByAddress(GPUVAddr src_addr, GPUVAddr dst_addr);
     /// (starfox) NVIDIA DLSS (glue/edenvk_dlss.h) from the images at those addresses into dst
     bool SwrDlssByAddress(GPUVAddr color, GPUVAddr depth, GPUVAddr motion, GPUVAddr dst, float jx, float jy, float mvx,
-                          float mvy, bool reset);
+                          float mvy, bool reset, u32 color_fmt = 0, u32 depth_fmt = 0, u32 motion_fmt = 0);
 
     bool BlitImage(const Tegra::Engines::Fermi2D::Surface& dst,
                    const Tegra::Engines::Fermi2D::Surface& src,

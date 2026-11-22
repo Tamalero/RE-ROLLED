@@ -162,7 +162,7 @@ public:
 
     /// (starfox) NVIDIA DLSS for the game's upscale: colour, depth and motion at those addresses into dst
     virtual bool SwrDlssByAddress(u64 color, u64 depth, u64 motion, u64 dst, float jx, float jy, float mvx, float mvy,
-                                  bool reset) {
+                                  bool reset, u32 color_fmt = 0, u32 depth_fmt = 0, u32 motion_fmt = 0) {
         return false;
     }
 

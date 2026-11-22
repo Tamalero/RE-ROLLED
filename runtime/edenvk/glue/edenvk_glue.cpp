@@ -50,8 +50,8 @@ unsigned long long swr_present_count;   // (starfox) presents so far
 int swr_trace_on;   // (starfox) SWR_EVK_TRACE=N[,M...]: trace every operation of the frame that ends at present N
 std::vector<std::array<u64, 4>> swr_last_gfx_images;   // vk_graphics_pipeline.cpp: the last draw's images (tracing)
 int swr_blit_plain;   // (starfox) texture_cache.h SwrBlitByAddress: plain blit while set
-struct SwrDlssIn { u64 color, depth, motion; float jx, jy, mvx, mvy; unsigned long long present; };
-static SwrDlssIn swr_dlss_in{0, 0, 0, 0, 0, 0, 0, ~0ull};   // (starfox) the docked prepass's DLSS inputs (edenvk_compute)
+struct SwrDlssIn { u64 color, depth, motion; float jx, jy, mvx, mvy; unsigned long long present; bool fresh; };
+static SwrDlssIn swr_dlss_in{0, 0, 0, 0, 0, 0, 0, ~0ull, false};   // (starfox) the docked prepass's DLSS inputs (edenvk_compute)
 namespace Vulkan { extern std::atomic<bool> swr_dlss_failed; }   // vk_texture_cache.cpp: NGX refused or failed
 std::vector<std::array<u64, 4>> swr_last_cs_images;   // (starfox) vk_compute_pipeline.cpp: the last dispatch's images
 
@@ -503,7 +503,7 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
             float sx, sy, px, py; std::memcpy(&sx, &w[0x198 / 4], 4); std::memcpy(&sy, &w[0x19c / 4], 4);   // (the prepass's own motion scale)
             std::memcpy(&px, &w[0x1e0 / 4], 4); std::memcpy(&py, &w[0x1e4 / 4], 4);
             extern unsigned long long swr_present_count;
-            swr_dlss_in = {col, dep, mot, jx, jy, sx, sy, swr_present_count};   // (sx, sy: -960, 540 docked: clip-space deltas -> pixels)
+            swr_dlss_in = {col, dep, mot, jx, jy, sx, sy, swr_present_count, true};   // (sx, sy: -960, 540 docked: clip-space deltas -> pixels)
             static int nl; if (nl < 12) { nl++; logf_(1, "vulkan: DLSS inputs: colour %llx depth %llx motion %llx jitter %.4f %.4f (c0+1a0 %.6f %.6f, mv scale c0+198 %.6f %.6f, c0+1e0 %.6f %.6f) present %llu\n",
                 (unsigned long long)col, (unsigned long long)dep, (unsigned long long)mot, jx, jy, ax, ay, sx, sy, px, py, swr_present_count); }
         }
@@ -680,7 +680,15 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
                     const bool colour = f == 16 || f == 21 || f == 0 || f == 51 || f == 35;
                     if ((im[3] >> 16) != 2 && colour && a < da && a > sa) { sa = a; asrc = im[0]; }
                 }
-                if (!fixed && asrc && adst && want_dlss && swr_dlss_in.present == swr_present_count && !Vulkan::swr_dlss_failed.load()) {
+                // (11-21) the prepass's inputs are used once, at the next upscale, whatever the present count (it was required to be
+                // the same present: a present landing between the two dropped that frame to FSR and broke DLSS's history)
+                static unsigned dl_n, fb_n, fb_noin, fb_img; static auto dl_t = std::chrono::steady_clock::now();
+                if (want_dlss && std::chrono::steady_clock::now() - dl_t > std::chrono::seconds(1)) {   // once a second: what ran
+                    if (dl_n + fb_n) logf_(1, "vulkan: upscale last second: DLSS %u, fallback %u (no prepass inputs %u, images not found %u)\n", dl_n, fb_n, fb_noin, fb_img);
+                    dl_n = fb_n = fb_noin = fb_img = 0; dl_t = std::chrono::steady_clock::now(); }
+                if (want_dlss && !(swr_dlss_in.fresh && swr_present_count - swr_dlss_in.present <= 2)) ++fb_noin;
+                if (!fixed && asrc && adst && want_dlss && swr_dlss_in.fresh && swr_present_count - swr_dlss_in.present <= 2 && !Vulkan::swr_dlss_failed.load()) {
+                    swr_dlss_in.fresh = false;
                     // The motion scale is the prepass's own (c0+0x198/0x19c: clip-space deltas to pixels, -960/540 at 1080p): on
                     // Switch 2 the game's network IS DLSS, fed the way NVIDIA's DLSS wants. SWR_DLSS_MV / SWR_DLSS_JITTER=<sx>,<sy>:
                     // multipliers on top (tests)
@@ -691,13 +699,15 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
                     static unsigned long long last = 0;
                     const bool reset = last + 4 < swr_present_count;
                     const bool ok = g->gpu->Renderer().ReadRasterizer()->SwrDlssByAddress(asrc, swr_dlss_in.depth, swr_dlss_in.motion, adst,
-                        swr_dlss_in.jx * jsx, swr_dlss_in.jy * jsy, swr_dlss_in.mvx * mvx, swr_dlss_in.mvy * mvy, reset);
+                        swr_dlss_in.jx * jsx, swr_dlss_in.jy * jsy, swr_dlss_in.mvx * mvx, swr_dlss_in.mvy * mvy, reset,
+                        51u /* A8B8G8R8_SRGB */, 111u /* D32_FLOAT_S8_UINT */, 46u /* R16G16_FLOAT */);
+                    if (!ok) ++fb_img;
                     static int nd; if (nd < 4) { nd++; logf_(1, "vulkan: DLSS %llx -> %llx (depth %llx motion %llx): %s\n", (unsigned long long)asrc,
                         (unsigned long long)adst, (unsigned long long)swr_dlss_in.depth, (unsigned long long)swr_dlss_in.motion, ok ? "recorded" : "an image is missing"); }
-                    if (ok) { last = swr_present_count; std::snprintf(g_swr_upscale, sizeof g_swr_upscale, "DLSS"); extern unsigned long long swr_dlss_count; ++swr_dlss_count; goto dlss_done; }
+                    if (ok) { last = swr_present_count; ++dl_n; std::snprintf(g_swr_upscale, sizeof g_swr_upscale, "DLSS"); extern unsigned long long swr_dlss_count; ++swr_dlss_count; goto dlss_done; }
                 }
                 if (!fixed && asrc && adst) {
-                    if (want_dlss) std::snprintf(g_swr_upscale, sizeof g_swr_upscale, "FSR");
+                    if (want_dlss) { ++fb_n; std::snprintf(g_swr_upscale, sizeof g_swr_upscale, "FSR"); }
                     const bool ok = g->gpu->Renderer().ReadRasterizer()->SwrBlitByAddress(asrc, adst);
                     static int na; if (na < 6) { na++; logf_(1, "vulkan: DLSS stand-in (bindings) %llx -> %llx: %s\n", (unsigned long long)asrc, (unsigned long long)adst, ok ? "copied" : "an image is missing"); }
                     extern unsigned long long swr_dlss_count; if (ok) { ++swr_dlss_count; goto dlss_done; }
