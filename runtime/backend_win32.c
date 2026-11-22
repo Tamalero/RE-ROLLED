@@ -32,8 +32,10 @@ extern int g_opt_fps;
 
 static int g_ls_mode=0; static char g_ls_path[1024];
 
+static char g_winsize[32];   /* (starfox) window_size= WxH or native (video_init) */
 void backend_ini(const char* k, const char* v){
   if(!strcmp(k,"fullscreen")) g_want_fs=atoi(v);
+  else if(!strcmp(k,"window_size")) snprintf(g_winsize,sizeof g_winsize,"%s",v);
   else if(!strcmp(k,"lossless_scaling")) g_ls_mode=atoi(v);
   else if(!strcmp(k,"lossless_path")) strncpy(g_ls_path,v,1023);
   else if(!strcmp(k,"seconds")) g_seconds=atoi(v);
@@ -315,6 +317,11 @@ static void win_thread(void* arg){ (void)arg;
 
 void video_init(const char* title){
   snprintf(g_title,sizeof g_title,"%s - SwitchRecomp [%s]  (F1 help)",title,g_opt_docked? "DOCKED" : "HANDHELD");
+  { /* (starfox) window_size: native = the game's output 1:1 (the tester), else WxH; default 1280x720 */
+    int w=0, h=0;
+    if(!strcmp(g_winsize,"native")){ w= g_opt_docked? 3840 : 1920; h= g_opt_docked? 2160 : 1080; }
+    else if(sscanf(g_winsize,"%dx%d",&w,&h)!=2){ w=0; h=0; }
+    if(w>=320 && h>=200){ g_ww=w; g_wh=h; } }
   xinput_load(); timeBeginPeriod(1);
   g_ready=CreateEventA(NULL,TRUE,FALSE,NULL);
   _beginthread(win_thread,1<<20,NULL);

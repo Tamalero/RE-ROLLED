@@ -22,8 +22,10 @@ static char g_script[8192]; static char g_title[256]; static volatile int g_shot
 static u64 keys_held;
 extern int g_opt_fps;
 
+static char g_winsize[32];   /* (starfox) window_size= WxH or native (video_init) */
 void backend_ini(const char* k, const char* v){
   if(!strcmp(k,"fullscreen")) g_want_fs=atoi(v);
+  else if(!strcmp(k,"window_size")) snprintf(g_winsize,sizeof g_winsize,"%s",v);
   else if(!strcmp(k,"seconds")) g_seconds=atoi(v);
   else if(!strcmp(k,"frames")) g_maxframes=atoi(v);
   else if(!strcmp(k,"shot")) strncpy(g_shot,v,1023);
@@ -110,7 +112,12 @@ static const char* HELP=
   "F11 / Alt+Enter = fullscreen   Esc = quit";
 
 void video_init(const char* title){
-  snprintf(g_title,sizeof g_title,"%s - SwitchRecomp [%s]  (F1 help)",title,g_opt_docked? "DOCKED" : "HANDHELD");   /* (starfox) which mode runs (the tester) */
+  snprintf(g_title,sizeof g_title,"%s - SwitchRecomp [%s]  (F1 help)",title,g_opt_docked? "DOCKED" : "HANDHELD");
+  { /* (starfox) window_size: native = the game's output 1:1 (the tester), else WxH; default 1280x720 */
+    int w=0, h=0;
+    if(!strcmp(g_winsize,"native")){ w= g_opt_docked? 3840 : 1920; h= g_opt_docked? 2160 : 1080; }
+    else if(sscanf(g_winsize,"%dx%d",&w,&h)!=2){ w=0; h=0; }
+    if(w>=320 && h>=200){ g_ww=w; g_wh=h; } }   /* (starfox) which mode runs (the tester) */
   XInitThreads();
   /* let mesa run its own glthread so the driver work isn't on our GPU thread (deck, AMD/intel on linux) */
   if(!getenv("SWR_NO_GLTHREAD")) setenv("mesa_glthread","true",0);

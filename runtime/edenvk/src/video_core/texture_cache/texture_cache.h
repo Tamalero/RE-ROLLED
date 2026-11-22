@@ -770,6 +770,14 @@ void TextureCache<P>::UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t siz
     }
 }
 
+/// (starfox 11-21) The stand-ins read an 8-bit sRGB source raw (UNORM view): the game's upscale samples it that way and
+/// writes raw... TESTED WRONG (11-21): read raw, every docked frame came out 3-6x brighter; the game decodes it. So the
+/// default decodes (the image's own sRGB view); SWR_EVK_STANDIN_SRGB_DECODE=0 = the raw UNORM view (test)
+inline VideoCore::Surface::PixelFormat SwrRawFormat(VideoCore::Surface::PixelFormat f) {
+    static const bool raw = [] { const char* e = std::getenv("SWR_EVK_STANDIN_SRGB_DECODE"); return e && *e == '0'; }();
+    return raw && f == VideoCore::Surface::PixelFormat::A8B8G8R8_SRGB ? VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM : f;
+}
+
 template <class P>
 bool TextureCache<P>::SwrBlitByAddress(GPUVAddr src_addr, GPUVAddr dst_addr) {
     if constexpr (FRAMEBUFFER_BLITS) {
@@ -802,7 +810,7 @@ bool TextureCache<P>::SwrBlitByAddress(GPUVAddr src_addr, GPUVAddr dst_addr) {
         PrepareImage(src_id, false, false);
         PrepareImage(dst_id, true, false);
         const SubresourceRange range{.base = {.level = 0, .layer = 0}, .extent = {.levels = 1, .layers = 1}};
-        const ImageViewInfo src_info(ImageViewType::e2D, slot_images[src_id].info.format, range);
+        const ImageViewInfo src_info(ImageViewType::e2D, SwrRawFormat(slot_images[src_id].info.format), range);
         const ImageViewInfo dst_info(ImageViewType::e2D, slot_images[dst_id].info.format, range);
         const auto [src_fb, src_view_id] = RenderTargetFromImage(src_id, src_info);
         const auto [dst_fb, dst_view_id] = RenderTargetFromImage(dst_id, dst_info);
@@ -869,8 +877,8 @@ bool TextureCache<P>::SwrDlssByAddress(GPUVAddr color, GPUVAddr depth, GPUVAddr 
         PrepareImage(mid, false, false);
         PrepareImage(oid, true, false);
         const SubresourceRange range{.base = {.level = 0, .layer = 0}, .extent = {.levels = 1, .layers = 1}};
-        const auto view = [&](ImageId id) {
-            const ImageViewInfo info(ImageViewType::e2D, slot_images[id].info.format, range);
+        const auto view = [&](ImageId id) {   // (an sRGB source read raw: see SwrRawFormat)
+            const ImageViewInfo info(ImageViewType::e2D, SwrRawFormat(slot_images[id].info.format), range);
             return FindOrEmplaceImageView(id, info);
         };
         const ImageViewId cv = view(cid), dv = view(did), mv = view(mid);
