@@ -28,6 +28,8 @@
 #include <vector>
 
 #include "common/settings.h"
+#include "edenvk_dlss.h"
+#include <atomic>
 #include "core/core.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/framebuffer_layout.h"
@@ -48,6 +50,9 @@ unsigned long long swr_present_count;   // (starfox) presents so far
 int swr_trace_on;   // (starfox) SWR_EVK_TRACE=N[,M...]: trace every operation of the frame that ends at present N
 std::vector<std::array<u64, 4>> swr_last_gfx_images;   // vk_graphics_pipeline.cpp: the last draw's images (tracing)
 int swr_blit_plain;   // (starfox) texture_cache.h SwrBlitByAddress: plain blit while set
+struct SwrDlssIn { u64 color, depth, motion; float jx, jy, mvx, mvy; unsigned long long present; };
+static SwrDlssIn swr_dlss_in{0, 0, 0, 0, 0, 0, 0, ~0ull};   // (starfox) the docked prepass's DLSS inputs (edenvk_compute)
+namespace Vulkan { extern std::atomic<bool> swr_dlss_failed; }   // vk_texture_cache.cpp: NGX refused or failed
 std::vector<std::array<u64, 4>> swr_last_cs_images;   // (starfox) vk_compute_pipeline.cpp: the last dispatch's images
 
 extern "C" {
@@ -478,6 +483,31 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
     }
     kc.SwrLaunch(q);
     if (skip_net) prev_images = swr_last_cs_images;
+    {   // (starfox) DLSS's inputs: the docked prepass samples the scene colour (A8B8G8R8_SRGB), its depth (D32_FLOAT_S8_UINT)
+        // and motion (R16G16_FLOAT) and writes RGBA16F; its c0+0x1b0/0x1b4 is the frame's jitter (render pixels, Lichii).
+        // Kept for the game's upscale dispatch later in the same frame (memory starfox-dlss-plan-2026-11-21)
+        u64 col = 0, dep = 0, mot = 0; bool out16 = false;
+        for (const auto& im : swr_last_cs_images) {
+            const u64 kind = im[3] >> 16, f = im[3] & 0xFFFF;
+            if (kind == 0 && f == 51 && !col) col = im[0];
+            if (kind == 0 && f == 111 && !dep) dep = im[0];
+            if (kind == 0 && f == 46 && !mot) mot = im[0];
+            if (kind == 2 && f == 16) out16 = true;
+        }
+        const auto& ld = kc.launch_description;
+        if (col && dep && mot && out16 && (ld.const_buffer_enable_mask.Value() & 1) && ld.const_buffer_config[0].size.Value() >= 0x1e8) {
+            u32 w[0x1e8 / 4] = {};
+            g->gmmu->ReadBlock(ld.const_buffer_config[0].Address(), w, sizeof w);
+            float jx, jy, ax, ay; std::memcpy(&jx, &w[0x1b0 / 4], 4); std::memcpy(&jy, &w[0x1b4 / 4], 4);
+            std::memcpy(&ax, &w[0x1a0 / 4], 4); std::memcpy(&ay, &w[0x1a4 / 4], 4);
+            float sx, sy, px, py; std::memcpy(&sx, &w[0x198 / 4], 4); std::memcpy(&sy, &w[0x19c / 4], 4);   // (the prepass's own motion scale)
+            std::memcpy(&px, &w[0x1e0 / 4], 4); std::memcpy(&py, &w[0x1e4 / 4], 4);
+            extern unsigned long long swr_present_count;
+            swr_dlss_in = {col, dep, mot, jx, jy, sx, sy, swr_present_count};   // (sx, sy: -960, 540 docked: clip-space deltas -> pixels)
+            static int nl; if (nl < 12) { nl++; logf_(1, "vulkan: DLSS inputs: colour %llx depth %llx motion %llx jitter %.4f %.4f (c0+1a0 %.6f %.6f, mv scale c0+198 %.6f %.6f, c0+1e0 %.6f %.6f) present %llu\n",
+                (unsigned long long)col, (unsigned long long)dep, (unsigned long long)mot, jx, jy, ax, ay, sx, sy, px, py, swr_present_count); }
+        }
+    }
     if (skip_net && !net_layer.count(swr_prog)) {
         static std::vector<u8> code(0x40000);
         g->gmmu->ReadBlock(swr_prog, code.data(), code.size());
@@ -556,7 +586,7 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
         // SWR_DLSS_DST is a comma list: the game alternates two 1920x1080 sRGB outputs (81226f1000 and 81118f1000, one
         // per frame); with only one filled, every other frame showed the UI over black (the tester 11-16: "vibrating").
         // Each address that has an image gets the copy
-        static int off = -1; static u64 srcva; static std::vector<u64> dstvas;
+        static int off = -1; static u64 srcva; static std::vector<u64> dstvas; static bool want_dlss;
         if (off < 0) {
             // (starfox 11-21) the game's own upscale pass now runs correctly in Eden (handheld: clean, no bars), and the
             // stand-in's copy left horizontal black bars (the tester) - so it is off unless asked for:
@@ -568,6 +598,9 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
             const char* up = getenv("SWR_EVK_UPSCALER");
             const bool nv = g->gpu->Renderer().GetDeviceVendor() == "Nvidia";
             const bool autom = !up || !strcmp(up, "auto");
+            // DLSS: asked for (dlss) or auto on NVIDIA's driver with NGX built in; used when the frame has the docked prepass's
+            // inputs, FSR otherwise (handheld, the title's spatial pass)
+            want_dlss = SwrNgxWanted() && ((up && !strcmp(up, "dlss")) || (autom && nv));
             off = getenv("SWR_NO_DLSS_STANDIN") != nullptr || (up && !strcmp(up, "native")) || (autom && !nv);
             // RCAS sharpening, hundredths of a stop (0 = sharpest, Eden 25). Handheld 100 (the tester: fur pixelated at 25);
             // docked 200 = the softest: the skipped temporal network leaves the 1080p frame aliased and RCAS made it brutal
@@ -647,7 +680,24 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
                     const bool colour = f == 16 || f == 21 || f == 0 || f == 51 || f == 35;
                     if ((im[3] >> 16) != 2 && colour && a < da && a > sa) { sa = a; asrc = im[0]; }
                 }
+                if (!fixed && asrc && adst && want_dlss && swr_dlss_in.present == swr_present_count && !Vulkan::swr_dlss_failed.load()) {
+                    // The motion scale is the prepass's own (c0+0x198/0x19c: clip-space deltas to pixels, -960/540 at 1080p): on
+                    // Switch 2 the game's network IS DLSS, fed the way NVIDIA's DLSS wants. SWR_DLSS_MV / SWR_DLSS_JITTER=<sx>,<sy>:
+                    // multipliers on top (tests)
+                    static float mvx = 1.f, mvy = 1.f, jsx = 1.f, jsy = 1.f; static bool init_s;
+                    if (!init_s) { init_s = true;
+                        if (const char* e = getenv("SWR_DLSS_MV")) std::sscanf(e, "%f,%f", &mvx, &mvy);
+                        if (const char* e = getenv("SWR_DLSS_JITTER")) std::sscanf(e, "%f,%f", &jsx, &jsy); }
+                    static unsigned long long last = 0;
+                    const bool reset = last + 4 < swr_present_count;
+                    const bool ok = g->gpu->Renderer().ReadRasterizer()->SwrDlssByAddress(asrc, swr_dlss_in.depth, swr_dlss_in.motion, adst,
+                        swr_dlss_in.jx * jsx, swr_dlss_in.jy * jsy, swr_dlss_in.mvx * mvx, swr_dlss_in.mvy * mvy, reset);
+                    static int nd; if (nd < 4) { nd++; logf_(1, "vulkan: DLSS %llx -> %llx (depth %llx motion %llx): %s\n", (unsigned long long)asrc,
+                        (unsigned long long)adst, (unsigned long long)swr_dlss_in.depth, (unsigned long long)swr_dlss_in.motion, ok ? "recorded" : "an image is missing"); }
+                    if (ok) { last = swr_present_count; std::snprintf(g_swr_upscale, sizeof g_swr_upscale, "DLSS"); extern unsigned long long swr_dlss_count; ++swr_dlss_count; goto dlss_done; }
+                }
                 if (!fixed && asrc && adst) {
+                    if (want_dlss) std::snprintf(g_swr_upscale, sizeof g_swr_upscale, "FSR");
                     const bool ok = g->gpu->Renderer().ReadRasterizer()->SwrBlitByAddress(asrc, adst);
                     static int na; if (na < 6) { na++; logf_(1, "vulkan: DLSS stand-in (bindings) %llx -> %llx: %s\n", (unsigned long long)asrc, (unsigned long long)adst, ok ? "copied" : "an image is missing"); }
                     extern unsigned long long swr_dlss_count; if (ok) { ++swr_dlss_count; goto dlss_done; }

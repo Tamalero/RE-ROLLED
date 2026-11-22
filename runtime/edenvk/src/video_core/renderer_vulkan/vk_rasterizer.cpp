@@ -1279,6 +1279,12 @@ bool RasterizerVulkan::HasDrawTransformFeedback() {
     return device.IsTransformFeedbackDrawSupported();
 }
 
+bool RasterizerVulkan::SwrDlssByAddress(u64 color, u64 depth, u64 motion, u64 dst, float jx, float jy, float mvx,
+                                        float mvy, bool reset) {
+    std::scoped_lock lock{texture_cache.mutex};
+    return texture_cache.SwrDlssByAddress(color, depth, motion, dst, jx, jy, mvx, mvy, reset);
+}
+
 bool RasterizerVulkan::SwrBlitByAddress(u64 src_addr, u64 dst_addr) {
     std::scoped_lock lock{texture_cache.mutex};
     return texture_cache.SwrBlitByAddress(src_addr, dst_addr);

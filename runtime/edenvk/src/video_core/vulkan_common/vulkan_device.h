@@ -269,6 +269,11 @@ public:
         return logical;
     }
 
+    /// (starfox) the instance, for NVIDIA's NGX (DLSS)
+    VkInstance SwrInstance() const {
+        return instance;
+    }
+
     /// Returns the physical device.
     vk::PhysicalDevice GetPhysical() const {
         return physical;

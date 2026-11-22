@@ -17,6 +17,7 @@
 #include <vulkan/vulkan_core.h>
 #include "core/frontend/emu_window.h"
 #include "video_core/vulkan_common/vulkan_instance.h"
+#include "../../../glue/edenvk_dlss.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
@@ -82,6 +83,15 @@ namespace {
 #endif
     if (enable_validation && AreExtensionsSupported(dld, properties, std::array{VK_EXT_DEBUG_UTILS_EXTENSION_NAME}))
         extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    {   // (starfox) NVIDIA DLSS: the instance extensions NGX needs, when the loader has them (glue/edenvk_dlss.cpp)
+        static std::vector<std::string> ngx;
+        if (ngx.empty()) ngx = SwrNgxInstanceExtensions();
+        for (const auto& n : ngx) {
+            const bool have = std::ranges::any_of(properties, [&](const VkExtensionProperties& p) { return n == p.extensionName; });
+            const bool listed = std::ranges::any_of(extensions, [&](const char* e) { return n == e; });
+            if (have && !listed) extensions.push_back(n.c_str());
+        }
+    }
     return extensions;
 }
 

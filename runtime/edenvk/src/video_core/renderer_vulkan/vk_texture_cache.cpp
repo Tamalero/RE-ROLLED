@@ -28,6 +28,8 @@
 #include "video_core/renderer_vulkan/blit_image.h"
 #include "video_core/renderer_vulkan/present/fsr.h"
 #include "video_core/renderer_vulkan/present/util.h"
+#include "../../../glue/edenvk_dlss.h"
+#include <atomic>
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
@@ -1266,6 +1268,57 @@ void TextureCacheRuntime::ReinterpretImage(Image& dst, Image& src,
     });
 }
 
+namespace {
+// (starfox) the stand-ins' result (RGBA16F `out`, GENERAL, its writes done) into the game's output image: an 8-bit sRGB one
+// gets it raw through RGBA8 UNORM staging (the game's own pass writes it with SUST, which never encodes), any other a blit
+void SwrRecordStore(vk::CommandBuffer cmdbuf, VkImage out, VkImage dimg, VkImage stage, VkExtent2D ext) {
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const auto barrier = [&](VkImage img, VkAccessFlags src, VkAccessFlags dst, VkImageLayout old_layout) {
+        return VkImageMemoryBarrier{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr, .srcAccessMask = src,
+                                    .dstAccessMask = dst, .oldLayout = old_layout, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .image = img, .subresourceRange = range};
+    };
+    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                           barrier(out, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL));
+    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                           barrier(dimg, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL));
+    const VkImageBlit region{
+        .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .srcOffsets = {{0, 0, 0}, {static_cast<s32>(ext.width), static_cast<s32>(ext.height), 1}},
+        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .dstOffsets = {{0, 0, 0}, {static_cast<s32>(ext.width), static_cast<s32>(ext.height), 1}},
+    };
+    if (stage) {
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                               barrier(stage, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED));
+        cmdbuf.BlitImage(out, VK_IMAGE_LAYOUT_GENERAL, stage, VK_IMAGE_LAYOUT_GENERAL, region, VK_FILTER_NEAREST);
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                               barrier(stage, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL));
+        const VkImageCopy copy{.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffset = {0, 0, 0},
+                               .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffset = {0, 0, 0},
+                               .extent = {ext.width, ext.height, 1}};
+        cmdbuf.CopyImage(stage, VK_IMAGE_LAYOUT_GENERAL, dimg, VK_IMAGE_LAYOUT_GENERAL, copy);
+    } else {
+        cmdbuf.BlitImage(out, VK_IMAGE_LAYOUT_GENERAL, dimg, VK_IMAGE_LAYOUT_GENERAL, region, VK_FILTER_NEAREST);
+    }
+    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                           barrier(dimg, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL));
+}
+}  // namespace
+
+/// (starfox) the RGBA8 UNORM staging for a raw store into an 8-bit sRGB destination (else VK_NULL_HANDLE)
+VkImage TextureCacheRuntime::SwrRawStage(const Image& dst, VkExtent2D ext) {
+    const bool raw = dst.info.format == VideoCore::Surface::PixelFormat::A8B8G8R8_SRGB && !std::getenv("SWR_EVK_FSR_ENCODE");
+    if (!raw) return VK_NULL_HANDLE;
+    if (!swr_raw8 || swr_raw8_extent.width != ext.width || swr_raw8_extent.height != ext.height) {
+        scheduler.Finish();
+        swr_raw8 = CreateWrappedImage(memory_allocator, ext, VK_FORMAT_R8G8B8A8_UNORM);
+        swr_raw8_extent = ext;
+    }
+    return *swr_raw8;
+}
+
 bool TextureCacheRuntime::SwrFsrBlit(Image& dst, Image& src, ImageView& src_view, VkExtent2D dst_extent,
                                      VkExtent2D src_extent) {
     static constexpr size_t SETS = 3;   // cycled: the GPU may still read the previous frames' sets
@@ -1284,74 +1337,60 @@ bool TextureCacheRuntime::SwrFsrBlit(Image& dst, Image& src, ImageView& src_view
                   Common::Rectangle<f32>{0.0f, 0.0f, 1.0f, 1.0f});
     const VkImage out = swr_fsr->OutputImage(idx);
     const VkImage dimg = dst.Handle();
-    // (starfox 11-21) The game's upscale writes its sRGB output with SUST, which stores values raw (no sRGB encode);
-    // a blit into the sRGB image encodes them, so everything was encoded twice: too bright, posterized darks (the tester).
-    // For an 8-bit sRGB destination: blit into RGBA8 UNORM staging (no encode), then copy the bytes over
-    const bool raw = dst.info.format == VideoCore::Surface::PixelFormat::A8B8G8R8_SRGB && !std::getenv("SWR_EVK_FSR_ENCODE");
-    if (raw && (!swr_raw8 || swr_raw8_extent.width != dst_extent.width || swr_raw8_extent.height != dst_extent.height)) {
-        scheduler.Finish();
-        swr_raw8 = CreateWrappedImage(memory_allocator, dst_extent, VK_FORMAT_R8G8B8A8_UNORM);
-        swr_raw8_extent = dst_extent;
-    }
-    const VkImage stage = raw ? *swr_raw8 : VK_NULL_HANDLE;
+    // (starfox 11-21) The game's upscale writes its sRGB output with SUST (raw); a blit into the sRGB image encoded it
+    // again: too bright, posterized darks (the tester). SwrRecordStore stores it raw
+    const VkImage stage = SwrRawStage(dst, dst_extent);
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([out, dimg, dst_extent, stage](vk::CommandBuffer cmdbuf) {
-        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        const VkImageMemoryBarrier out_ready{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = out, .subresourceRange = range};
-        const VkImageMemoryBarrier dst_ready{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = dimg, .subresourceRange = range};
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, out_ready);
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, dst_ready);
-        const VkImageBlit region{
-            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .srcOffsets = {{0, 0, 0}, {static_cast<s32>(dst_extent.width), static_cast<s32>(dst_extent.height), 1}},
-            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .dstOffsets = {{0, 0, 0}, {static_cast<s32>(dst_extent.width), static_cast<s32>(dst_extent.height), 1}},
-        };
-        if (stage) {
-            const VkImageMemoryBarrier st_ready{
-                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr,
-                .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = stage, .subresourceRange = range};
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, st_ready);
-            cmdbuf.BlitImage(out, VK_IMAGE_LAYOUT_GENERAL, stage, VK_IMAGE_LAYOUT_GENERAL, region, VK_FILTER_NEAREST);
-            const VkImageMemoryBarrier st_done{
-                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr,
-                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-                .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = stage, .subresourceRange = range};
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, st_done);
-            const VkImageCopy copy{
-                .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffset = {0, 0, 0},
-                .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffset = {0, 0, 0},
-                .extent = {dst_extent.width, dst_extent.height, 1}};
-            cmdbuf.CopyImage(stage, VK_IMAGE_LAYOUT_GENERAL, dimg, VK_IMAGE_LAYOUT_GENERAL, copy);
-        } else {
-            cmdbuf.BlitImage(out, VK_IMAGE_LAYOUT_GENERAL, dimg, VK_IMAGE_LAYOUT_GENERAL, region, VK_FILTER_NEAREST);
-        }
-        const VkImageMemoryBarrier dst_done{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = dimg, .subresourceRange = range};
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, dst_done);
-    });
+    scheduler.Record([out, dimg, dst_extent, stage](vk::CommandBuffer cmdbuf) { SwrRecordStore(cmdbuf, out, dimg, stage, dst_extent); });
     // FSR bound its own pipeline, descriptor set, viewport and render passes: without this the game's next draws ran
     // with them (diamond-shaped geometry, garbled subtitles on VM 102)
     scheduler.InvalidateState();
+    return true;
+}
+
+std::atomic<bool> swr_dlss_failed{false};   // (starfox) NGX refused or an evaluation failed: the glue goes back to FSR
+
+bool TextureCacheRuntime::SwrDlss(Image& dst, Image& color, ImageView& color_view, Image& depth, ImageView& depth_view,
+                                  Image& motion, ImageView& motion_view, float jx, float jy, float mvx, float mvy, bool reset) {
+    if (!SwrNgxWanted() || swr_dlss_failed.load()) return false;
+    const VkExtent2D out{dst.info.size.width, dst.info.size.height};
+    if (!swr_dlss_out || swr_dlss_extent.width != out.width || swr_dlss_extent.height != out.height) {
+        scheduler.Finish();
+        swr_dlss_out = CreateWrappedImage(memory_allocator, out, VK_FORMAT_R16G16B16A16_SFLOAT);
+        swr_dlss_view = CreateWrappedImageView(device, swr_dlss_out, VK_FORMAT_R16G16B16A16_SFLOAT);
+        swr_dlss_extent = out;
+        LOG_INFO(Render_Vulkan, "DLSS for the game's upscale: {}x{} -> {}x{}", color.info.size.width, color.info.size.height,
+                 out.width, out.height);
+    }
+    const auto fmt = [&](PixelFormat f) { return MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, true, f).format; };
+    const auto img = [&](Image& i, ImageView& v, VkImageAspectFlags aspect) {
+        return SwrNgxImage{i.Handle(), v.Handle(Shader::TextureType::Color2D), fmt(v.format), i.info.size.width, i.info.size.height, aspect};
+    };
+    const SwrNgxImage ci = img(color, color_view, VK_IMAGE_ASPECT_COLOR_BIT);
+    const SwrNgxImage di = img(depth, depth_view, VK_IMAGE_ASPECT_DEPTH_BIT);
+    const SwrNgxImage mi = img(motion, motion_view, VK_IMAGE_ASPECT_COLOR_BIT);
+    const SwrNgxImage oi{*swr_dlss_out, *swr_dlss_view, VK_FORMAT_R16G16B16A16_SFLOAT, out.width, out.height, VK_IMAGE_ASPECT_COLOR_BIT};
+    const auto& dld = device.GetDispatchLoader();
+    const SwrNgxDevice dev{device.SwrInstance(), static_cast<VkPhysicalDevice>(device.GetPhysical()), *device.GetLogical(), dld.vkGetInstanceProcAddr, dld.vkGetDeviceProcAddr};
+    const VkImage dimg = dst.Handle();
+    const VkImage stage = SwrRawStage(dst, out);
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        const VkMemoryBarrier all{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .pNext = nullptr,
+                                  .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+        const VkImageMemoryBarrier out_ready{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr, .srcAccessMask = 0,
+            .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = oi.image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, all, {}, out_ready);
+        if (!SwrNgxEvaluate(*cmdbuf, dev, ci, di, mi, oi, jx, jy, mvx, mvy, reset)) {
+            swr_dlss_failed = true;
+            return;
+        }
+        SwrRecordStore(cmdbuf, oi.image, dimg, stage, out);
+    });
+    scheduler.InvalidateState();   // (NGX bound its own pipelines and descriptors)
     return true;
 }
 

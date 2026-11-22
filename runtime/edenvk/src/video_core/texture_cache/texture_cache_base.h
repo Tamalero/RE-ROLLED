@@ -217,6 +217,9 @@ public:
     /// Blit an image with the given parameters
     /// (starfox) DLSS stand-in: blit the newest 2D image at one GPU address over the one at another, whole size
     bool SwrBlitByAddress(GPUVAddr src_addr, GPUVAddr dst_addr);
+    /// (starfox) NVIDIA DLSS (glue/edenvk_dlss.h) from the images at those addresses into dst
+    bool SwrDlssByAddress(GPUVAddr color, GPUVAddr depth, GPUVAddr motion, GPUVAddr dst, float jx, float jy, float mvx,
+                          float mvy, bool reset);
 
     bool BlitImage(const Tegra::Engines::Fermi2D::Surface& dst,
                    const Tegra::Engines::Fermi2D::Surface& src,

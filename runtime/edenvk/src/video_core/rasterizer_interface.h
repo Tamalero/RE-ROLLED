@@ -160,6 +160,12 @@ public:
         return false;
     }
 
+    /// (starfox) NVIDIA DLSS for the game's upscale: colour, depth and motion at those addresses into dst
+    virtual bool SwrDlssByAddress(u64 color, u64 depth, u64 motion, u64 dst, float jx, float jy, float mvx, float mvy,
+                                  bool reset) {
+        return false;
+    }
+
     /// Attempt to use a faster method to perform a surface copy
     [[nodiscard]] virtual bool AccelerateSurfaceCopy(
         const Tegra::Engines::Fermi2D::Surface& src, const Tegra::Engines::Fermi2D::Surface& dst,

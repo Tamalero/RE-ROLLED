@@ -836,6 +836,50 @@ bool TextureCache<P>::SwrBlitByAddress(GPUVAddr src_addr, GPUVAddr dst_addr) {
 }
 
 template <class P>
+bool TextureCache<P>::SwrDlssByAddress(GPUVAddr color, GPUVAddr depth, GPUVAddr motion, GPUVAddr dst_addr, float jx,
+                                       float jy, float mvx, float mvy, bool reset) {
+    if constexpr (FRAMEBUFFER_BLITS) {
+        return false;
+    } else {
+        if (!gpu_memory) {
+            return false;
+        }
+        const auto pick = [&](GPUVAddr a) {   // (as SwrBlitByAddress: the newest 2D image starting there)
+            ImageId best{};
+            u64 best_tick = 0;
+            bool found = false;
+            ForEachImageInRegionGPU(gpu_memory->GetID(), a, 1, [&](ImageId id, Image& im) {
+                if (im.gpu_addr != a || im.info.num_samples != 1 || im.info.type != ImageType::e2D) {
+                    return;
+                }
+                if (!found || im.modification_tick > best_tick) {
+                    best = id;
+                    best_tick = im.modification_tick;
+                    found = true;
+                }
+            });
+            return best;
+        };
+        const ImageId cid = pick(color), did = pick(depth), mid = pick(motion), oid = pick(dst_addr);
+        if (!cid || !did || !mid || !oid) {
+            return false;
+        }
+        PrepareImage(cid, false, false);
+        PrepareImage(did, false, false);
+        PrepareImage(mid, false, false);
+        PrepareImage(oid, true, false);
+        const SubresourceRange range{.base = {.level = 0, .layer = 0}, .extent = {.levels = 1, .layers = 1}};
+        const auto view = [&](ImageId id) {
+            const ImageViewInfo info(ImageViewType::e2D, slot_images[id].info.format, range);
+            return FindOrEmplaceImageView(id, info);
+        };
+        const ImageViewId cv = view(cid), dv = view(did), mv = view(mid);
+        return runtime.SwrDlss(slot_images[oid], slot_images[cid], slot_image_views[cv], slot_images[did],
+                               slot_image_views[dv], slot_images[mid], slot_image_views[mv], jx, jy, mvx, mvy, reset);
+    }
+}
+
+template <class P>
 bool TextureCache<P>::BlitImage(const Tegra::Engines::Fermi2D::Surface& dst,
                                 const Tegra::Engines::Fermi2D::Surface& src,
                                 const Tegra::Engines::Fermi2D::Config& copy) {

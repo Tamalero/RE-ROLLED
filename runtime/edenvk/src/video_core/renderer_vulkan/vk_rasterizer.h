@@ -126,6 +126,8 @@ public:
     bool AccelerateConditionalRendering() override;
     bool HasDrawTransformFeedback() override;
     bool SwrBlitByAddress(u64 src_addr, u64 dst_addr) override;
+    bool SwrDlssByAddress(u64 color, u64 depth, u64 motion, u64 dst, float jx, float jy, float mvx, float mvy,
+                          bool reset) override;
     bool AccelerateSurfaceCopy(const Tegra::Engines::Fermi2D::Surface& src,
                                const Tegra::Engines::Fermi2D::Surface& dst,
                                const Tegra::Engines::Fermi2D::Config& copy_config) override;

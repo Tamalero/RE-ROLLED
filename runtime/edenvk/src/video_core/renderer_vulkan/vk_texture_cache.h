@@ -142,11 +142,18 @@ public:
     /// (starfox) Star Fox's DLSS stand-in through AMD FSR 1 (EASU upscale + RCAS sharpening) instead of a bilinear blit:
     /// src (the game's colour) -> dst (the DLSS output), sizes as allocated (rescaled). False = not done
     bool SwrFsrBlit(Image& dst, Image& src, ImageView& src_view, VkExtent2D dst_extent, VkExtent2D src_extent);
+    /// (starfox) NVIDIA DLSS for the game's upscale (glue/edenvk_dlss.h): colour, depth and motion of the frame into dst
+    bool SwrDlss(Image& dst, Image& color, ImageView& color_view, Image& depth, ImageView& depth_view, Image& motion,
+                 ImageView& motion_view, float jx, float jy, float mvx, float mvy, bool reset);
+    VkImage SwrRawStage(const Image& dst, VkExtent2D ext);
     std::shared_ptr<class FSR> swr_fsr;
     VkExtent2D swr_fsr_extent{};
     size_t swr_fsr_index{};
     vk::Image swr_raw8;   // (starfox) RGBA8 UNORM staging: the FSR result goes into an sRGB image raw, as the game's SUST does
     VkExtent2D swr_raw8_extent{};
+    vk::Image swr_dlss_out;   // (starfox) DLSS's RGBA16F output, then stored into the game's image
+    vk::ImageView swr_dlss_view;
+    VkExtent2D swr_dlss_extent{};
 
     std::span<const VkFormat> ViewFormats(PixelFormat format) {
         return view_formats[static_cast<std::size_t>(format)];

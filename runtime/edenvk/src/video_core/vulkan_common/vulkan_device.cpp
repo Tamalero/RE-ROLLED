@@ -30,6 +30,7 @@
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
 #include "video_core/vulkan_common/vma.h"
 #include "video_core/vulkan_common/vulkan_device.h"
+#include "../../../glue/edenvk_dlss.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 
@@ -736,6 +737,12 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
                                VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
     }
 
+    if (is_nvidia) {   // (starfox) NVIDIA DLSS: the device extensions NGX needs, when the device has them (glue/edenvk_dlss.cpp)
+        std::string added;
+        for (const auto& n : SwrNgxDeviceExtensions())
+            if (supported_extensions.contains(n) && !loaded_extensions.contains(n)) { loaded_extensions.insert(n); added += " " + n; }
+        if (!added.empty()) LOG_INFO(Render_Vulkan, "DLSS (NGX) device extensions:{}", added);
+    }
     logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
 
     graphics_queue = logical.GetQueue(graphics_family);
