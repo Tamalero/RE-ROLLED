@@ -523,6 +523,17 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
             std::memcpy(&px, &w[0x1e0 / 4], 4); std::memcpy(&py, &w[0x1e4 / 4], 4);
             extern unsigned long long swr_present_count;
             swr_dlss_in = {col, dep, mot, jx, jy, sx, sy, swr_present_count, true};   // (sx, sy: -960, 540 docked: clip-space deltas -> pixels)
+            {   // (11-21 night) the prepass's other per-frame values, logged when they change: c0+0x1e0/0x1e4 looks like a render
+                // scale (1.0 seen); the text/Arwings go 1080p-soft at random (the tester) = dynamic resolution?
+                static u32 last[8]; static int nch;
+                const u32 now[8] = {w[0x1e0 / 4], w[0x1e4 / 4], w[0x1a0 / 4], w[0x1a4 / 4], w[0x198 / 4], w[0x19c / 4], w[0x1b8 / 4], w[0x1bc / 4]};
+                if (std::memcmp(now, last, sizeof now) && nch < 400) {
+                    ++nch; std::memcpy(last, now, sizeof now);
+                    float f[8]; std::memcpy(f, now, sizeof f);
+                    logf_(1, "vulkan: prepass c0 changed at present %llu: 1e0 %g %g | 1a0 %g %g | 198 %g %g | 1b8 %g %g\n", swr_present_count,
+                          f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+                }
+            }
             {   // the colour as the prepass reads it, for DLSS: the resolve draw overwrites this image before the upscale
                 // SWR_DLSS_SNAP=1 (test only): the copy is BEFORE the resolve's post-processing (exposure, grading): too dark
                 static const bool snap = [] { const char* e = getenv("SWR_DLSS_SNAP"); const char* u = getenv("SWR_EVK_UPSCALER");
@@ -920,11 +931,12 @@ void edenvk_present(u64 addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 
                     continue;
                 }
                 const u32 bpp = half ? 8 : 4;
-                const size_t sz = Tegra::Texture::CalculateSize(true, bpp, w, h, 1, 4, 0);
+                const size_t sz = Tegra::Texture::CalculateSize(true, bpp, w, h, 1, getenv("SWR_EVK_DUMP_BH") ? static_cast<u32>(atoi(getenv("SWR_EVK_DUMP_BH"))) : 4u, 0);
                 if (const auto c = g->gmmu->GpuToCpuAddress(a)) g->gpu->Renderer().ReadRasterizer()->FlushRegion(*c, sz, VideoCommon::CacheType::All);
                 std::vector<u8> raw(sz), lin(static_cast<size_t>(w) * h * bpp);
                 g->gmmu->ReadBlockUnsafe(a, raw.data(), sz);
-                Tegra::Texture::UnswizzleTexture(lin, raw, bpp, w, h, 1, 4, 0);
+                static const u32 dbh = [] { const char* e = getenv("SWR_EVK_DUMP_BH"); return e ? static_cast<u32>(atoi(e)) : 4u; }();   // block height log2 (4K targets: 7?)
+                Tegra::Texture::UnswizzleTexture(lin, raw, bpp, w, h, 1, dbh, 0);
                 auto h2f = [](u16 v) -> float { const u32 s = (v >> 15) & 1, ex = (v >> 10) & 31, m = v & 1023;
                     float r = ex == 0 ? std::ldexp(static_cast<float>(m), -24) : ex == 31 ? 65504.0f : std::ldexp(static_cast<float>(m | 1024), static_cast<int>(ex) - 25);
                     return s ? -r : r; };

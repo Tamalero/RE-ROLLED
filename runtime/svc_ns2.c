@@ -123,9 +123,18 @@ static KEvent* sps_ev(u32 s){ s&=63; if(!g_sps[s].ev){ g_sps[s].ev=kevent_new("s
 static void sps_poll(void){ for(int i=0;i<64;i++) if(g_sps[i].armed && (i32)(syncpt_read(g_sps[i].id)-g_sps[i].val)>=0){ g_sps[i].armed=0; kevent_signal(sps_ev(i)); } }
 /* vi2 31/32 events: the display's vsync, every 16.7 ms (the main thread waits on 32 before its first frame) */
 static KEvent* g_vsync[2];
+/* (starfox 11-21) 31 AcquireNativeEvent(u32 slot) hands out one event PER SLOT; 261 binds a slot to the vsync, 263/265/
+   267/269/271 to a display value's change (refresh rate, HDR status, HDR paper white, buffer max resolution, mode
+   capability: Lichii nx2_gsv.h). All slots used to share one 60 Hz event: Star Fox's four watchers (refresh 0, max
+   resolution 1, HDR 2, paper white 3) raced for each signal, and whether the max-resolution one ran decided 4K or its
+   720p fallback output, at random (the tester's "soft" runs). A change slot fires once when bound (read the current value)
+   and never again (the values don't change); an unbound or vsync slot fires every vblank, as before */
+static KEvent* g_vev[8]; static u8 g_vkind[8];   /* 0 unbound (vblank), 1 vsync, 2 change, 3 unbound by the game */
+static int g_vslots_old=-1;   /* SWR_VI2_SHARED_EVENT=1: the old single shared event */
 static void sc_thread(void* a){ (void)a; u64 next=plat_ns()+16666667;
   for(;;){ plat_sleep_ns(1000000); ns2_lock(); sc_refresh(); sps_poll();
-    if(plat_ns()>=next){ next+=16666667; if(plat_ns()>next) next=plat_ns()+16666667; for(int i=0;i<2;i++) if(g_vsync[i]) kevent_signal(g_vsync[i]); }
+    if(plat_ns()>=next){ next+=16666667; if(plat_ns()>next) next=plat_ns()+16666667; for(int i=0;i<2;i++) if(g_vsync[i]) kevent_signal(g_vsync[i]);
+      for(int i=0;i<8;i++) if(g_vev[i] && g_vkind[i]<=1) kevent_signal(g_vev[i]); }
     ns2_unlock(); } }
 
 static int sync_disp(SvcObj* o, IpcCtx* c){   /* ISyncpointSupervisor */
@@ -270,10 +279,14 @@ static int vi2_present(Vi2* v, Vi2Client* s, IpcCtx* c){
   { extern int swr_tl_on(void); extern void swr_tl_add(u32,u64,u64,u64,u64,u64); if(swr_tl_on()){ u64 t=plat_ns(); swr_tl_add(0x1001,t,t,0,0,0); } }   /* SWR_TIMELINE */
   u32 slot=W(c,4)&0xFF; if(!s->has_display || slot>=15) return K_INVSTATE;
   NsImage* im=image_find(W(c,5)); if(!im || !im->window_pool) return K_NOTFOUND;
+  { static u32 lastcr=~0u; static int ncl; u32 cr7=W(c,7); if(cr7!=lastcr && ncl<200){ ncl++; lastcr=cr7;
+      LOG("switch 2: present crop changed: %ux%u (word 7 %08x) image %u slot %u client %p words 4-10: %08x %08x %08x %08x %08x %08x %08x\n", cr7? (cr7&0xFFFF)+1 : 0, cr7? (cr7>>16)+1 : 0, cr7,
+          im? im->id : 0, W(c,4)&0xFF, (void*)s, W(c,4), W(c,5), W(c,6), W(c,7), W(c,8), W(c,9), W(c,10)); } }   /* (starfox 11-21) soft = 1080p crop? */
   u32 fence=~W(c,22), fval=W(c,24);
   /* word 7: the crop, (bottom << 16) | right, inclusive. Mario Kart World renders 1920x1080 into its 3840x2160 window
      images and shows only that corner (it filled a quarter of the screen without this) */
-  { extern volatile i32 g_vi_crop[4]; u32 cr=W(c,7); if(cr){ g_vi_crop[0]=0; g_vi_crop[1]=0; g_vi_crop[2]=(i32)(cr&0xFFFF)+1; g_vi_crop[3]=(i32)(cr>>16)+1; } else memset((void*)g_vi_crop,0,sizeof g_vi_crop); }
+  { extern volatile i32 g_vi_crop[4]; static int nocrop=-1; if(nocrop<0) nocrop= getenv("SWR_VI_NOCROP")!=NULL;   /* (test) */
+    u32 cr= nocrop? 0 : W(c,7); if(cr){ g_vi_crop[0]=0; g_vi_crop[1]=0; g_vi_crop[2]=(i32)(cr&0xFFFF)+1; g_vi_crop[3]=(i32)(cr>>16)+1; } else memset((void*)g_vi_crop,0,sizeof g_vi_crop); }
   /* the image is complete once the GPU reached the fence. Mario Kart World passes no fence (its NativeSyncHandle is -1,
      which reads as syncpoint 0 here): that wait never ended and cost 200 ms each frame (5 FPS). The present goes to the
      GPU thread behind the submits that draw it anyway */
@@ -327,7 +340,11 @@ static int vi2_disp(SvcObj* o, IpcCtx* c){   /* IVi2Session */
       { int any=0; for(int i=0;i<32;i++) any|=v->notes[i]!=0; if(any) kevent_signal(v->ev); }
       out_move_h(c,ev_h(v->ev)); break;
     case 13: break;                                                     /* ReleaseNotificationEvent */
-    case 31: case 32: { int i=c->cmd-31; if(!g_vsync[i]){ g_vsync[i]=kevent_new(i? "vi2 vsync 32" : "vi2 vsync 31",0); kobj_ref(&g_vsync[i]->o); }
+    case 31: if(g_vslots_old<0) g_vslots_old= getenv("SWR_VI2_SHARED_EVENT")!=NULL;
+      if(!g_vslots_old){ u32 i=W(c,2)&7; if(!g_vev[i]){ char nm[24]; snprintf(nm,sizeof nm,"vi2 slot %u",i); g_vev[i]=kevent_new(nm,0); kobj_ref(&g_vev[i]->o); g_vkind[i]=0; }
+        out_move_h(c,ev_h(g_vev[i])); break; }
+      /* fall through: the old shared event */
+    case 32: { int i=c->cmd-31; if(!g_vsync[i]){ g_vsync[i]=kevent_new(i? "vi2 vsync 32" : "vi2 vsync 31",0); kobj_ref(&g_vsync[i]->o); }
       out_move_h(c,ev_h(g_vsync[i])); break; }                            /* vsync events, signalled at 60 Hz */
     case 21: { u64 a,sz; buf_out(c,0,&a,&sz); if(sz<sizeof v->notes){ rc=K_INVSIZE; break; }   /* GetNotifications */
       memcpy(GP(a),v->notes,sizeof v->notes); memset(v->notes,0,sizeof v->notes); if(v->ev) kevent_clear(v->ev); break; }
@@ -339,7 +356,24 @@ static int vi2_disp(SvcObj* o, IpcCtx* c){   /* IVi2Session */
     case 111: if(!s && tok==NAME_DEFAULT){ v->endpoint=1; v->endpoint_token=tok; break; }   /* Mario Kart World opens it by display name ("default", "default") */
       if(!s || !s->has_display || v->endpoint){ rc= s? K_INVSTATE : K_NOTFOUND; break; } v->endpoint=1; v->endpoint_token=tok; break;   /* OpenEndpoint */
     case 112: if(!v->endpoint){ rc=K_NOTFOUND; break; } v->endpoint=0; break;   /* CloseEndpoint */
+    case 261: case 263: case 265: case 267: case 269: case 271: { u32 i=W(c,4)&7;   /* Bind{Vsync,RefreshRate,HdrStatus,HdrPaperWhite,BufferMaxResolution,ModeCapability}Event {name, slot} */
+      if(g_vslots_old>0 || !g_vev[i]) break;
+      g_vkind[i]= c->cmd==261? 1 : 2; if(c->cmd!=261) kevent_signal(g_vev[i]);
+      { static int nl; if(nl<8){ nl++; LOG("switch 2: vi2 slot %u bound to %s\n",i,c->cmd==261? "vsync" : c->cmd==263? "refresh rate" : c->cmd==265? "HDR status" : c->cmd==267? "HDR paper white" : c->cmd==269? "buffer max resolution" : "mode capability"); } }
+      break; }
+    case 262: case 264: case 266: case 268: case 270: case 272: { u32 i=W(c,4)&7; if(g_vslots_old<=0 && g_vev[i]) g_vkind[i]=3; break; }   /* Unbind...Event */
     case 104: case 105: break;   /* display "default", ~75 times a second in Mario Kart World: success, no outputs */
+    /* (starfox 11-21) 103 QueryDisplayRefreshRate: u32 Hz + a bool (Lichii nx2_gsv.h; DefaultDisplay takes -1, 60 or 120).
+       106 GetBufferMaxResolution: the "default" display's highest buffer resolution mode. Answered with zeros (mode 0),
+       Star Fox fell back to a 1280x720 output (crop 1280x720 in its 4K window images) whenever it went by this, and to 4K
+       otherwise: docked runs went "soft" (the 720p corner stretched) for random stretches (the tester). Lichii: 1 -> 720p,
+       2 -> 1080p, 4/8 -> higher; docked 8 here (a 4K TV), handheld 2. SWR_VI2_MAXRES=<n> overrides */
+    case 103: out32(c,60); out32(c,0); break;
+    case 106: { u64 name=W64(c,2); static long forced=-2; if(forced==-2){ const char* e=getenv("SWR_VI2_MAXRES"); forced= e? strtol(e,NULL,0) : -1; }
+      extern int g_opt_docked; u64 mode= forced>=0? (u64)forced : g_opt_docked? 8 : 2;
+      if(name!=NAME_DEFAULT){ rc=RC(114,7); out64(c,0); break; }
+      { static int nl; if(nl<2){ nl++; LOG("switch 2: display buffer max resolution mode %llu\n",(unsigned long long)mode); } }
+      out64(c,mode); break; }
     case 201: { u32 a=W(c,4), b=W(c,5);                                 /* RegisterClientState {token, retire, available} */
       if(!tok || a>=32 || b>=32 || a==b){ rc=K_INVCOMB; break; } u32 sl=(1u<<a)|(1u<<b);
       if(s || (v->client_slots&sl)){ rc=K_INVSTATE; break; }
