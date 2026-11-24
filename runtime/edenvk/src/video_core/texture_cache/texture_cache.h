@@ -614,7 +614,11 @@ FramebufferId TextureCache<P>::GetFramebufferId(const RenderTargets& key) {
 static int SwrOwnedMode() {
     // =lut (3): only 64x64x64 3D images (the grading LUTs), so other GPU-written 3D volumes (the froxel light volumes)
     // still take CPU/DMA writes such as their per-frame clears
-    static const int owned = [] { const char* e = std::getenv("SWR_EVK_GPU_OWNED"); return !e ? 1 : !std::strcmp(e, "all") ? 2 : !std::strcmp(e, "lut") ? 3 : std::atoi(e) ? 1 : 0; }();
+    // (11-24) default = lut: with every GPU-written 3D image owned, the volumetric fog's light volumes (88x50xN R32_UINT,
+    // atomic light injection) never got their per-frame clears on NVIDIA -> no orange haze, dust motes as dark discs,
+    // square light-grid patches on skin (4090 Peppy 36.7/23.7/15.1 -> 62.9/38.5/22.5 = the V620's 62.1/38.2/22.2).
+    // SWR_EVK_GPU_OWNED=3d: the old rule (every GPU-written 3D image)
+    static const int owned = [] { const char* e = std::getenv("SWR_EVK_GPU_OWNED"); return !e ? 3 : !std::strcmp(e, "all") ? 2 : !std::strcmp(e, "lut") ? 3 : !std::strcmp(e, "3d") ? 1 : std::atoi(e) ? 1 : 0; }();
     return owned;
 }
 static bool SwrOwnedImage(const ImageBase& image, int owned) {
