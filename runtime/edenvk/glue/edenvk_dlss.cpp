@@ -37,7 +37,7 @@ bool SwrNgxWanted() {
 std::vector<std::string> SwrNgxInstanceExtensions() { return {}; }
 std::vector<std::string> SwrNgxDeviceExtensions() { return {}; }
 bool SwrNgxEvaluate(VkCommandBuffer, const SwrNgxDevice&, const SwrNgxImage&, const SwrNgxImage&, const SwrNgxImage&,
-                    const SwrNgxImage&, float, float, float, float, bool) {
+                    const SwrNgxImage&, float, float, float, float, bool, const SwrNgxImage*) {
     return false;
 }
 
@@ -218,7 +218,7 @@ std::vector<std::string> SwrNgxDeviceExtensions() {
 
 bool SwrNgxEvaluate(VkCommandBuffer cmd, const SwrNgxDevice& dev, const SwrNgxImage& color, const SwrNgxImage& depth,
                     const SwrNgxImage& motion, const SwrNgxImage& output, float jitter_x, float jitter_y, float mv_scale_x,
-                    float mv_scale_y, bool reset) {
+                    float mv_scale_y, bool reset, const SwrNgxImage* bias_mask) {
     if (!SwrNgxWanted()) return false;
     State& s = st();
     std::scoped_lock lk{s.mu};
@@ -232,6 +232,9 @@ bool SwrNgxEvaluate(VkCommandBuffer cmd, const SwrNgxDevice& dev, const SwrNgxIm
     ep.InRenderSubrectDimensions = {color.width, color.height};
     ep.InReset = reset ? 1 : 0;
     ep.InMVScaleX = mv_scale_x, ep.InMVScaleY = mv_scale_y;
+    // (starfox) where translucent layers dominate (fog/dust cards over fast terrain), trust the current colour
+    NVSDK_NGX_Resource_VK bm{};
+    if (bias_mask) { bm = res(*bias_mask, false); ep.pInBiasCurrentColorMask = &bm; ep.InBiasCurrentColorSubrectBase = {0, 0}; }
     const NVSDK_NGX_Result r = NGX_VULKAN_EVALUATE_DLSS_EXT(cmd, s.feature, s.params, &ep);
     if (NVSDK_NGX_FAILED(r)) {
         static int n;

@@ -844,6 +844,35 @@ bool TextureCache<P>::SwrBlitByAddress(GPUVAddr src_addr, GPUVAddr dst_addr) {
 }
 
 template <class P>
+bool TextureCache<P>::SwrMaskByAddress(GPUVAddr hdr, int stage) {
+    if constexpr (FRAMEBUFFER_BLITS) {
+        return false;
+    } else {
+        if (!gpu_memory) {
+            return false;
+        }
+        ImageId best{};
+        u64 best_tick = 0;
+        bool found = false;
+        ForEachImageInRegionGPU(gpu_memory->GetID(), hdr, 1, [&](ImageId id, Image& im) {
+            if (im.gpu_addr != hdr || im.info.num_samples != 1 || im.info.type != ImageType::e2D || im.info.size.width < 640) {
+                return;
+            }
+            if (!found || im.modification_tick > best_tick) {
+                best = id;
+                best_tick = im.modification_tick;
+                found = true;
+            }
+        });
+        if (!found) {
+            return false;
+        }
+        PrepareImage(best, false, false);
+        return runtime.SwrMaskSnap(slot_images[best], stage);
+    }
+}
+
+template <class P>
 bool TextureCache<P>::SwrDlssByAddress(GPUVAddr color, GPUVAddr depth, GPUVAddr motion, GPUVAddr dst_addr, float jx,
                                        float jy, float mvx, float mvy, bool reset, u32 color_fmt, u32 depth_fmt,
                                        u32 motion_fmt, u32 dst_fmt, u32 dst_w, u32 dst_h) {

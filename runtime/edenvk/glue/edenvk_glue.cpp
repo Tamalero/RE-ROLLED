@@ -523,6 +523,25 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
             std::memcpy(&px, &w[0x1e0 / 4], 4); std::memcpy(&py, &w[0x1e4 / 4], 4);
             extern unsigned long long swr_present_count;
             swr_dlss_in = {col, dep, mot, jx, jy, sx, sy, swr_present_count, true};   // (sx, sy: -960, 540 docked: clip-space deltas -> pixels)
+            {   // (11-24, debug) SWR_DLSS_C0_LOG=<from>-<to>: every prepass c0 word (up to 0x400 bytes) that changed since the last
+                // prepass, jitter (0x1b0/0x1b4) left out: look for the game's history-reset word at camera cuts
+                static int from = -1, to = -1;
+                if (from < 0) { from = 0; to = -1; if (const char* e = getenv("SWR_DLSS_C0_LOG")) std::sscanf(e, "%d-%d", &from, &to); }
+                if (to >= 0 && (int)swr_present_count >= from && (int)swr_present_count <= to) {
+                    static u32 prev[0x100]; static bool have;
+                    u32 cur[0x100] = {};
+                    const u32 n = std::min<u32>(0x400, ld.const_buffer_config[0].size.Value()) / 4;
+                    g->gmmu->ReadBlock(ld.const_buffer_config[0].Address(), cur, n * 4);
+                    std::string o; char t[48];
+                    for (u32 i = 0; i < n && have; ++i) {
+                        if (i == 0x1b0 / 4 || i == 0x1b4 / 4 || cur[i] == prev[i]) continue;
+                        float fa, fb; std::memcpy(&fa, &prev[i], 4); std::memcpy(&fb, &cur[i], 4);
+                        std::snprintf(t, sizeof t, " %x:%08x->%08x(%.4g)", i * 4, prev[i], cur[i], fb); o += t;
+                    }
+                    logf_(1, "vulkan: prepass c0 present %llu (%u words):%s\n", swr_present_count, n, o.c_str());
+                    std::memcpy(prev, cur, sizeof cur); have = true;
+                }
+            }
             {   // (11-21 night) the prepass's other per-frame values, logged when they change: c0+0x1e0/0x1e4 looks like a render
                 // scale (1.0 seen); the text/Arwings go 1080p-soft at random (the tester) = dynamic resolution?
                 static u32 last[8]; static int nch;

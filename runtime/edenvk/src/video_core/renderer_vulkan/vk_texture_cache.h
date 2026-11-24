@@ -146,6 +146,31 @@ public:
     bool SwrDlss(Image& dst, Image& color, ImageView& color_view, Image& depth, ImageView& depth_view, Image& motion,
                  ImageView& motion_view, float jx, float jy, float mvx, float mvy, bool reset);
     VkImage SwrRawStage(const Image& dst, VkExtent2D ext);
+    /// (starfox) DLSS bias-current-colour mask (host_shaders/swr_dlss_mask.comp): stage 0 copies the HDR scene when the
+    /// opaque pass ends, stage 1 copies it again before tone mapping and builds the R8 mask from the two
+    bool SwrMaskSnap(Image& hdr, int stage);
+    vk::Image swr_mask_s0, swr_mask_s1, swr_mask_img;
+    vk::ImageView swr_mask_s0_view, swr_mask_s1_view, swr_mask_view;
+    vk::Sampler swr_mask_sampler;
+    vk::DescriptorPool swr_mask_pool;
+    vk::DescriptorSetLayout swr_mask_set_layout;
+    vk::DescriptorSets swr_mask_sets;
+    vk::PipelineLayout swr_mask_layout;
+    vk::ShaderModule swr_mask_shader;
+    vk::Pipeline swr_mask_pipeline;
+    VkExtent2D swr_mask_extent{};
+    VkFormat swr_mask_hdr_format{};
+    bool swr_mask_s0_done{};   // this frame's stage 0 happened
+    bool swr_mask_valid{};     // a mask was built this frame and not used yet
+    // the motion vectors scaled by (1 - mask) (host_shaders/swr_dlss_mv.comp): copy of the game's motion, then ours
+    vk::Image swr_mv_src, swr_mv_out;
+    vk::ImageView swr_mv_src_view, swr_mv_out_view;
+    vk::DescriptorPool swr_mv_pool;
+    vk::DescriptorSets swr_mv_sets;
+    vk::ShaderModule swr_mv_shader;
+    vk::Pipeline swr_mv_pipeline;
+    VkFormat swr_mv_format{};
+    bool swr_mv_use{};
     /// (starfox) DLSS's colour as the prepass saw it: the resolve draw writes the same image again before the upscale
     bool SwrDlssSnap(Image& color);
     vk::Image swr_dlss_snap;

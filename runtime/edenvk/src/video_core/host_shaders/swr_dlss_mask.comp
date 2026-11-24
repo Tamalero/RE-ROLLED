@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// (starfox) DLSS bias-current-colour mask: how much of each pixel's final HDR colour the translucent layers added.
+// s0 = the HDR scene when the opaque pass ends (before the fog composite), s1 = the same target just before tone mapping.
+// Star Fox's Venom dive: the terrain's motion vectors are right for the terrain, but fog/dust cards that barely move
+// cover it; where they dominate DLSS should trust the current colour instead of history dragged by the terrain's motion.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D s0;
+layout(binding = 1) uniform sampler2D s1;
+layout(binding = 2, r8) uniform writeonly image2D mask;
+
+layout(push_constant) uniform PushConstants {
+    vec4 k;   // x: share where the mask starts, y: share where it is full, z: strength (0..1)
+} pc;
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 size = imageSize(mask);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+    const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
+    const vec3 a = texelFetch(s0, p, 0).rgb;
+    const vec3 b = texelFetch(s1, p, 0).rgb;
+    const float added = dot(abs(b - a), lw);
+    const float share = added / max(dot(b, lw), 1e-4);
+    const float m = clamp((share - pc.k.x) / max(pc.k.y - pc.k.x, 1e-4), 0.0, 1.0) * pc.k.z;
+    imageStore(mask, p, vec4(m));
+}

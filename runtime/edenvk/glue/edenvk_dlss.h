@@ -36,4 +36,4 @@ struct SwrNgxDevice {
 /// jitter: in render pixels; mv_scale: what turns the motion texture's values into render pixels. False = not done
 bool SwrNgxEvaluate(VkCommandBuffer cmd, const SwrNgxDevice& dev, const SwrNgxImage& color, const SwrNgxImage& depth,
                     const SwrNgxImage& motion, const SwrNgxImage& output, float jitter_x, float jitter_y, float mv_scale_x,
-                    float mv_scale_y, bool reset);
+                    float mv_scale_y, bool reset, const SwrNgxImage* bias_mask = nullptr);

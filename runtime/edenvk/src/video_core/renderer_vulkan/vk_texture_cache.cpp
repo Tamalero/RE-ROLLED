@@ -22,6 +22,8 @@
 #include "common/settings.h"
 
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
+#include "video_core/host_shaders/swr_dlss_mask_comp_spv.h"
+#include "video_core/host_shaders/swr_dlss_mv_comp_spv.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 
 #include "video_core/engines/fermi_2d.h"
@@ -1350,6 +1352,105 @@ bool TextureCacheRuntime::SwrFsrBlit(Image& dst, Image& src, ImageView& src_view
 
 std::atomic<bool> swr_dlss_failed{false};   // (starfox) NGX refused or an evaluation failed: the glue goes back to FSR
 
+bool TextureCacheRuntime::SwrMaskSnap(Image& hdr, int stage) {
+    if (!SwrNgxWanted() || swr_dlss_failed.load()) return false;
+    const VkExtent2D ext{hdr.info.size.width, hdr.info.size.height};
+    const VkFormat f = MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, true, hdr.info.format).format;
+    if (!swr_mask_pipeline || swr_mask_extent.width != ext.width || swr_mask_extent.height != ext.height || swr_mask_hdr_format != f) {
+        scheduler.Finish();
+        const auto make = [&](VkFormat fmt, VkImageUsageFlags usage) {
+            return memory_allocator.CreateImage(VkImageCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = nullptr, .flags = 0, .imageType = VK_IMAGE_TYPE_2D,
+                .format = fmt, .extent = {ext.width, ext.height, 1}, .mipLevels = 1, .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .queueFamilyIndexCount = 0, .pQueueFamilyIndices = nullptr,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED});
+        };
+        const VkImageUsageFlags snap_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        swr_mask_s0 = make(f, snap_usage);
+        swr_mask_s1 = make(f, snap_usage);
+        swr_mask_img = make(VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        swr_mask_s0_view = CreateWrappedImageView(device, swr_mask_s0, f);
+        swr_mask_s1_view = CreateWrappedImageView(device, swr_mask_s1, f);
+        swr_mask_view = CreateWrappedImageView(device, swr_mask_img, VK_FORMAT_R8_UNORM);
+        if (!swr_mask_shader) {
+            swr_mask_sampler = CreateWrappedSampler(device, VK_FILTER_NEAREST);
+            swr_mask_set_layout = CreateWrappedDescriptorSetLayout(device,
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                VK_SHADER_STAGE_COMPUTE_BIT);
+            const VkPushConstantRange pcr{.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = 16};
+            swr_mask_layout = device.GetLogical().CreatePipelineLayout(VkPipelineLayoutCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pNext = nullptr, .flags = 0, .setLayoutCount = 1,
+                .pSetLayouts = swr_mask_set_layout.address(), .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr});
+            swr_mask_shader = CreateWrappedShaderModule(device, SWR_DLSS_MASK_COMP_SPV);
+            swr_mask_pipeline = CreateWrappedComputePipeline(device, swr_mask_layout, *swr_mask_shader);
+        }
+        swr_mask_pool = CreateWrappedDescriptorPool(device, 2, 1,
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
+        const std::array layouts{*swr_mask_set_layout};
+        swr_mask_sets = CreateWrappedDescriptorSets(swr_mask_pool, layouts);
+        const VkDescriptorImageInfo i0{*swr_mask_sampler, *swr_mask_s0_view, VK_IMAGE_LAYOUT_GENERAL};
+        const VkDescriptorImageInfo i1{*swr_mask_sampler, *swr_mask_s1_view, VK_IMAGE_LAYOUT_GENERAL};
+        const VkDescriptorImageInfo i2{VK_NULL_HANDLE, *swr_mask_view, VK_IMAGE_LAYOUT_GENERAL};
+        const auto w = [&](u32 b, VkDescriptorType t, const VkDescriptorImageInfo* ii) {
+            return VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .pNext = nullptr, .dstSet = swr_mask_sets[0],
+                .dstBinding = b, .dstArrayElement = 0, .descriptorCount = 1, .descriptorType = t, .pImageInfo = ii,
+                .pBufferInfo = nullptr, .pTexelBufferView = nullptr};
+        };
+        const std::array writes{w(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &i0), w(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &i1),
+                                w(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &i2)};
+        device.GetLogical().UpdateDescriptorSets(writes, {});
+        swr_mask_extent = ext;
+        swr_mask_hdr_format = f;
+        swr_mask_valid = false;
+        LOG_INFO(Render_Vulkan, "DLSS bias mask: {}x{} from the HDR scene (format {})", ext.width, ext.height, static_cast<u32>(hdr.info.format));
+    }
+    if (stage == 0) swr_mask_s0_done = true;
+    else if (!swr_mask_s0_done) return false;   // no opaque-pass copy this frame
+    static float k[4] = {-1, 0, 0, 0};
+    if (k[0] < 0) {   // SWR_DLSS_MASK_K=<start share>,<full share>,<strength>
+        k[0] = 0.02f; k[1] = 0.12f; k[2] = 1.0f;   // (11-24 rig: 41 -> 13 box edges in the Venom dive)
+        if (const char* e = std::getenv("SWR_DLSS_MASK_K")) std::sscanf(e, "%f,%f,%f", &k[0], &k[1], &k[2]);
+    }
+    const VkImage src = hdr.Handle(), dst = stage == 0 ? *swr_mask_s0 : *swr_mask_s1, mimg = *swr_mask_img;
+    const VkPipeline pipe = *swr_mask_pipeline;
+    const VkPipelineLayout lay = *swr_mask_layout;
+    const VkDescriptorSet set = swr_mask_sets[0];
+    const float kk[4] = {k[0], k[1], k[2], 0};
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        const auto barrier = [&](VkImage img, VkAccessFlags sa, VkAccessFlags da, VkImageLayout old_layout) {
+            return VkImageMemoryBarrier{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr, .srcAccessMask = sa,
+                                        .dstAccessMask = da, .oldLayout = old_layout, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .image = img, .subresourceRange = range};
+        };
+        const std::array pre{barrier(src, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL),
+                             barrier(dst, VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED)};
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, {}, {}, pre);
+        const VkImageCopy copy{.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffset = {0, 0, 0},
+                               .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffset = {0, 0, 0},
+                               .extent = {ext.width, ext.height, 1}};
+        cmdbuf.CopyImage(src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL, copy);
+        const std::array post{barrier(src, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL),
+                              barrier(dst, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL)};
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, {}, {}, post);
+        if (stage == 0) return;
+        const std::array mpre{barrier(mimg, VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED)};
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, {}, {}, mpre);
+        cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, lay, 0, set, {});
+        cmdbuf.PushConstants(lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof kk, kk);
+        cmdbuf.Dispatch((ext.width + 7) / 8, (ext.height + 7) / 8, 1);
+        const std::array mpost{barrier(mimg, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT, VK_IMAGE_LAYOUT_GENERAL)};
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, {}, {}, mpost);
+    });
+    scheduler.InvalidateState();   // (our own pipeline and descriptors were bound)
+    if (stage == 1) { swr_mask_valid = true; swr_mask_s0_done = false; }
+    return true;
+}
+
 bool TextureCacheRuntime::SwrDlssSnap(Image& color) {
     // (starfox 11-21) The docked frame: scene -> prepass (reads the colour) -> network -> a resolve draw that writes the
     // SAME colour image -> the game's upscale (where DLSS runs). So DLSS read the resolve's output, not the frame its
@@ -1424,9 +1525,104 @@ bool TextureCacheRuntime::SwrDlss(Image& dst, Image& color, ImageView& color_vie
         } else if (ns < 4) { ns++; LOG_INFO(Render_Vulkan, "DLSS: no colour snapshot this frame, reading the live colour"); }
         swr_dlss_snap_valid = false;
     }
+    SwrNgxImage mask_img{};
+    const SwrNgxImage* mask = nullptr;
+    {   // the translucent-layer mask built this frame (SwrMaskSnap), once; SWR_DLSS_MASK=0 = without it
+        static const bool use_mask = [] { const char* e = std::getenv("SWR_DLSS_MASK"); return !(e && *e == '0'); }();
+        static int nm;
+        // SWR_DLSS_MASK_MODE=mv (default): motion vectors x (1 - mask); =bias: NGX's bias-current-colour mask (DLSS 4's
+        // transformer presets ignore it: 42 box edges with it forced to 1 everywhere, as without it)
+        static const bool bias_mode = [] { const char* e = std::getenv("SWR_DLSS_MASK_MODE"); return e && !std::strcmp(e, "bias"); }();
+        if (use_mask && swr_mask_valid && swr_mask_extent.width == color.info.size.width && swr_mask_extent.height == color.info.size.height) {
+            if (bias_mode) {
+                mask_img = SwrNgxImage{*swr_mask_img, *swr_mask_view, VK_FORMAT_R8_UNORM, swr_mask_extent.width, swr_mask_extent.height, VK_IMAGE_ASPECT_COLOR_BIT};
+                mask = &mask_img;
+                if (nm < 2) { nm++; LOG_INFO(Render_Vulkan, "DLSS uses the translucent-layer bias mask"); }
+            } else if (motion.info.size.width == swr_mask_extent.width && motion.info.size.height == swr_mask_extent.height) {
+                const VkFormat mf = MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, true, motion.info.format).format;
+                if (!swr_mv_pipeline || swr_mv_format != mf || !swr_mv_src) {
+                    scheduler.Finish();
+                    const VkExtent2D ext = swr_mask_extent;
+                    const auto make = [&](VkFormat fmt, VkImageUsageFlags usage) {
+                        return memory_allocator.CreateImage(VkImageCreateInfo{
+                            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = nullptr, .flags = 0, .imageType = VK_IMAGE_TYPE_2D,
+                            .format = fmt, .extent = {ext.width, ext.height, 1}, .mipLevels = 1, .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage,
+                            .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .queueFamilyIndexCount = 0, .pQueueFamilyIndices = nullptr,
+                            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED});
+                    };
+                    swr_mv_src = make(mf, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                    swr_mv_out = make(VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                    swr_mv_src_view = CreateWrappedImageView(device, swr_mv_src, mf);
+                    swr_mv_out_view = CreateWrappedImageView(device, swr_mv_out, VK_FORMAT_R16G16_SFLOAT);
+                    if (!swr_mv_shader) {
+                        swr_mv_shader = CreateWrappedShaderModule(device, SWR_DLSS_MV_COMP_SPV);
+                        swr_mv_pipeline = CreateWrappedComputePipeline(device, swr_mask_layout, *swr_mv_shader);   // same set layout
+                    }
+                    swr_mv_pool = CreateWrappedDescriptorPool(device, 2, 1, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
+                    const std::array layouts{*swr_mask_set_layout};
+                    swr_mv_sets = CreateWrappedDescriptorSets(swr_mv_pool, layouts);
+                    const VkDescriptorImageInfo i0{*swr_mask_sampler, *swr_mv_src_view, VK_IMAGE_LAYOUT_GENERAL};
+                    const VkDescriptorImageInfo i1{*swr_mask_sampler, *swr_mask_view, VK_IMAGE_LAYOUT_GENERAL};
+                    const VkDescriptorImageInfo i2{VK_NULL_HANDLE, *swr_mv_out_view, VK_IMAGE_LAYOUT_GENERAL};
+                    const auto w = [&](u32 bnd, VkDescriptorType t, const VkDescriptorImageInfo* ii) {
+                        return VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .pNext = nullptr, .dstSet = swr_mv_sets[0],
+                            .dstBinding = bnd, .dstArrayElement = 0, .descriptorCount = 1, .descriptorType = t, .pImageInfo = ii,
+                            .pBufferInfo = nullptr, .pTexelBufferView = nullptr};
+                    };
+                    const std::array writes{w(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &i0), w(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &i1),
+                                            w(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &i2)};
+                    device.GetLogical().UpdateDescriptorSets(writes, {});
+                    swr_mv_format = mf;
+                    LOG_INFO(Render_Vulkan, "DLSS motion vectors: scaled by the translucent-layer mask");
+                }
+                const VkImage msrc = motion.Handle(), mcopy = *swr_mv_src, mout = *swr_mv_out;
+                const VkPipeline pipe = *swr_mv_pipeline;
+                const VkPipelineLayout lay = *swr_mask_layout;
+                const VkDescriptorSet set = swr_mv_sets[0];
+                const VkExtent2D ext = swr_mask_extent;
+                scheduler.RequestOutsideRenderPassOperationContext();
+                scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+                    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    const auto barrier = [&](VkImage img, VkAccessFlags sa, VkAccessFlags da, VkImageLayout old_layout) {
+                        return VkImageMemoryBarrier{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .pNext = nullptr, .srcAccessMask = sa,
+                                                    .dstAccessMask = da, .oldLayout = old_layout, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                                    .image = img, .subresourceRange = range};
+                    };
+                    const std::array pre{barrier(msrc, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL),
+                                         barrier(mcopy, VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED)};
+                    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, {}, {}, pre);
+                    const VkImageCopy copy{.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffset = {0, 0, 0},
+                                           .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffset = {0, 0, 0},
+                                           .extent = {ext.width, ext.height, 1}};
+                    cmdbuf.CopyImage(msrc, VK_IMAGE_LAYOUT_GENERAL, mcopy, VK_IMAGE_LAYOUT_GENERAL, copy);
+                    const std::array mid{barrier(msrc, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL),
+                                         barrier(mcopy, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL),
+                                         barrier(mout, VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED)};
+                    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, {}, {}, mid);
+                    cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                    cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, lay, 0, set, {});
+                    const float kk[4] = {0, 0, 0, 0};
+                    cmdbuf.PushConstants(lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof kk, kk);
+                    cmdbuf.Dispatch((ext.width + 7) / 8, (ext.height + 7) / 8, 1);
+                    const std::array post{barrier(mout, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT, VK_IMAGE_LAYOUT_GENERAL)};
+                    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, {}, {}, post);
+                });
+                scheduler.InvalidateState();
+                swr_mv_use = true;
+                if (nm < 2) { nm++; LOG_INFO(Render_Vulkan, "DLSS uses motion vectors scaled by the translucent-layer mask"); }
+            }
+        }
+        swr_mask_valid = false;
+    }
     const SwrNgxImage di = img(depth, depth_view, VK_IMAGE_ASPECT_DEPTH_BIT);
-    const SwrNgxImage mi = img(motion, motion_view, VK_IMAGE_ASPECT_COLOR_BIT);
+    SwrNgxImage mi = img(motion, motion_view, VK_IMAGE_ASPECT_COLOR_BIT);
     const SwrNgxImage oi{*swr_dlss_out, *swr_dlss_view, VK_FORMAT_R16G16B16A16_SFLOAT, out.width, out.height, VK_IMAGE_ASPECT_COLOR_BIT};
+    if (swr_mv_use) {   // (set above this frame) the mask-scaled copy instead of the game's motion texture
+        mi = SwrNgxImage{*swr_mv_out, *swr_mv_out_view, VK_FORMAT_R16G16_SFLOAT, swr_mask_extent.width, swr_mask_extent.height, VK_IMAGE_ASPECT_COLOR_BIT};
+        swr_mv_use = false;
+    }
     const auto& dld = device.GetDispatchLoader();
     const SwrNgxDevice dev{device.SwrInstance(), static_cast<VkPhysicalDevice>(device.GetPhysical()), *device.GetLogical(), dld.vkGetInstanceProcAddr, dld.vkGetDeviceProcAddr};
     const VkImage dimg = dst.Handle();
@@ -1441,7 +1637,7 @@ bool TextureCacheRuntime::SwrDlss(Image& dst, Image& color, ImageView& color_vie
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = oi.image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, all, {}, out_ready);
-        if (!SwrNgxEvaluate(*cmdbuf, dev, ci, di, mi, oi, jx, jy, mvx, mvy, reset)) {
+        if (!SwrNgxEvaluate(*cmdbuf, dev, ci, di, mi, oi, jx, jy, mvx, mvy, reset, mask ? &mask_img : nullptr)) {
             swr_dlss_failed = true;
             return;
         }

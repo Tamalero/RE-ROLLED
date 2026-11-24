@@ -50,6 +50,8 @@
 
 std::atomic<unsigned long long> swr_draws;   // SwitchRecomp: draw count for the log
 extern int swr_trace_on;   // (starfox) SWR_EVK_TRACE, defined in glue/edenvk_glue.cpp
+extern unsigned long long swr_present_count;   // (starfox) presents so far (glue)
+#include "../../../glue/edenvk_dlss.h"
 extern "C" void swr_watch_arm(unsigned long long, unsigned long long);   // (starfox) runtime plat.c, SWR_WATCH_HOT
 extern std::vector<std::array<u64, 4>> swr_last_gfx_images;
 static void SwrTraceTargets(char* b, size_t n, const Tegra::Engines::Maxwell3D& m) {
@@ -520,6 +522,34 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
 
 void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
     swr_draws++;
+    {   // (starfox) DLSS bias mask from the HDR scene (texture_cache SwrMaskByAddress, host_shaders/swr_dlss_mask.comp):
+        // opaque pass = HDR target drawn with the velocity target bound; its end = the first HDR draw without velocity (the
+        // fog composite) -> copy 0; the first draw into the 1080p scene without velocity (tone mapping) -> copy 1 + mask.
+        // SWR_DLSS_MASK=0 off; SWR_DLSS_MASK_RT=<hdr>,<velocity>,<ldr> (hex) other targets
+        static const bool on = [] { const char* e = std::getenv("SWR_DLSS_MASK"); return !(e && *e == '0') && SwrNgxWanted(); }();
+        static u64 hdr = 0x4504000ull, vel = 0x8104fe2000ull, ldr = 0x8122f62000ull;
+        static const bool init = [] { if (const char* e = std::getenv("SWR_DLSS_MASK_RT")) std::sscanf(e, "%llx,%llx,%llx",
+            reinterpret_cast<unsigned long long*>(&hdr), reinterpret_cast<unsigned long long*>(&vel), reinterpret_cast<unsigned long long*>(&ldr)); return true; }();
+        (void)init;
+        static int state = 0;   // 0 nothing yet, 1 opaque pass seen, 2 copy 0 done, 3 mask built
+        static unsigned long long frame = ~0ull;
+        if (on) {
+            if (frame != ::swr_present_count) { frame = ::swr_present_count; state = 0; }
+            const auto& r = maxwell3d->regs;
+            const auto rt = [&](u32 i) -> u64 { return i < r.rt_control.count ? r.rt[r.rt_control.Map(i)].Address() : 0; };
+            const u64 rt0 = rt(0), rt1 = rt(1);
+            if (rt0 == hdr && rt1 == vel) {
+                if (state == 0) state = 1;
+            } else if (rt0 == hdr && state == 1) {
+                std::scoped_lock lock{texture_cache.mutex};
+                if (texture_cache.SwrMaskByAddress(hdr, 0)) state = 2;
+            } else if (rt0 == ldr && rt1 != vel && state == 2) {
+                std::scoped_lock lock{texture_cache.mutex};
+                texture_cache.SwrMaskByAddress(hdr, 1);
+                state = 3;
+            }
+        }
+    }
     // (starfox, debug) SWR_EVK_PICK=x:y[,x:y...] (render-target pixels): during traced frames (SWR_EVK_TRACE), read
     // those pixels of every bound block-linear colour target before and after each draw and log "T pick" when they
     // change: which draw paints a given pixel (Pepper's trim). Slow: two GPU syncs per draw, use on one frame only.

@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// (starfox) DLSS motion vectors scaled down where translucent layers dominate (mask from swr_dlss_mask.comp).
+// DLSS 4 (transformer presets) ignores the bias-current-colour mask; with motion vectors at 0 there, its history stays
+// in place under the fog/dust cards instead of being dragged by the terrain's (correct, but hidden) motion.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D mv;
+layout(binding = 1) uniform sampler2D mask;
+layout(binding = 2, rg16f) uniform writeonly image2D out_mv;
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 size = imageSize(out_mv);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+    const vec2 v = texelFetch(mv, p, 0).xy;
+    const float m = texelFetch(mask, p, 0).r;
+    imageStore(out_mv, p, vec4(v * (1.0 - m), 0.0, 0.0));
+}
