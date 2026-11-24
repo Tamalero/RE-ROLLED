@@ -906,7 +906,7 @@ void edenvk_present(u64 addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 
             if (!parsed) { parsed = true; if (const char* e = getenv("SWR_EVK_DUMP_IMAGE")) while (*e) {
                 unsigned long long a = 0; unsigned w = 0, h = 0; int pn = 0, used = 0;
                 if (std::sscanf(e, "%llx:%ux%u:%d%n", &a, &w, &h, &pn, &used) < 4 || !used) break;
-                e += used; int half = 0; if (e[0] == ':' && (e[1] == 'h' || e[1] == 'u' || e[1] == 'b' || e[1] == 'c' || e[1] == 'r')) { half = e[1] == 'h' ? 1 : e[1] == 'u' ? 2 : e[1] == 'b' ? 3 : e[1] == 'r' ? 5 : 4; e += 2; }
+                e += used; int half = 0; if (e[0] == ':' && (e[1] == 'h' || e[1] == 'u' || e[1] == 'b' || e[1] == 'c' || e[1] == 'r' || e[1] == 'm')) { half = e[1] == 'h' ? 1 : e[1] == 'u' ? 2 : e[1] == 'b' ? 3 : e[1] == 'r' ? 5 : e[1] == 'm' ? 6 : 4; e += 2; }
                 dl.emplace_back(a, w, h, pn, half); if (*e == ',') ++e; else break; } }
             for (const auto& [a, w, h, pn, half] : dl) {
                 if (pn != n + 1) continue;
@@ -930,7 +930,7 @@ void edenvk_present(u64 addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 
                     }
                     continue;
                 }
-                const u32 bpp = (half && half != 5) ? 8 : 4;
+                const u32 bpp = half == 6 ? 1 : (half && half != 5) ? 8 : 4;   // :m = raw 1 byte/pixel (R8 masks)
                 const size_t sz = Tegra::Texture::CalculateSize(true, bpp, w, h, 1, getenv("SWR_EVK_DUMP_BH") ? static_cast<u32>(atoi(getenv("SWR_EVK_DUMP_BH"))) : 4u, 0);
                 if (const auto c = g->gmmu->GpuToCpuAddress(a)) g->gpu->Renderer().ReadRasterizer()->FlushRegion(*c, sz, VideoCommon::CacheType::All);
                 std::vector<u8> raw(sz), lin(static_cast<size_t>(w) * h * bpp);
@@ -940,7 +940,7 @@ void edenvk_present(u64 addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 
                 auto h2f = [](u16 v) -> float { const u32 s = (v >> 15) & 1, ex = (v >> 10) & 31, m = v & 1023;
                     float r = ex == 0 ? std::ldexp(static_cast<float>(m), -24) : ex == 31 ? 65504.0f : std::ldexp(static_cast<float>(m | 1024), static_cast<int>(ex) - 25);
                     return s ? -r : r; };
-                if (half == 5) {   // ":r": the unswizzled bytes as they are (4 bytes/pixel), dumpraw_<gva>_<present>.bin (R16G16F motion...)
+                if (half == 5 || half == 6) {   // ":r" (4 bytes/pixel) / ":m" (1 byte/pixel): the unswizzled bytes, dumpraw_<gva>_<present>.bin
                     char fr[96]; std::snprintf(fr, sizeof fr, "dumpraw_%llx_%d.bin", (unsigned long long)a, pn);
                     if (std::FILE* f = std::fopen(fr, "wb")) { std::fwrite(lin.data(), 1, lin.size(), f); std::fclose(f); }
                     continue;
