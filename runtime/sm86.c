@@ -825,6 +825,13 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
     if(g_ws && op12==0x988){ if(g_ws_ld) ws_mark(L); g_ws_st=1; }
     int st= op12==0x986||op12==0x988||op12==0x987; u32 addr=gr(L,F(w,24,8)); i32 off=(i32)(F(w,40,24)<<8)>>8; u32 sz=F(w,73,3);
     u32 ua= nou? 63 : st? F(w,64,6) : F(w,32,6); u32 data= st? gr(L,F(w,32,8)) : d;
+    /* (starfox) LDS (0x984) adds the uniform register only with bit 91 set (nvdisasm -b SM86: with it clear, bits 32-37
+       are ignored and print no UR; set, they print [Ra+URn]). 609 LDS in Star Fox's shaders have it clear with 0 there:
+       we added UR0, which those shaders never set, to every shared-memory read. The ambient-occlusion blurs (633x356,
+       LDS.64 [R.X8+-0x20..0x20]) then smeared one value per workgroup, and the bottom third of the AO stayed unwritten:
+       a dark band below row 729 of every 1080p frame (the tester's "rectangles"/"bars"). SWR_SM86_LDS_UR_OLD=1 = old */
+    { static int lo=-1; if(lo<0) lo= getenv("SWR_SM86_LDS_UR_OLD")!=NULL;
+      if(!lo && op12==0x984 && !F(w,91,1)) ua=63; }
     /* shared addresses can count vectors instead of bytes (.X4 .X8 .X16, bits 78-79): MKW's cube reduction does
        STS.128 [R.X16] and the channels of neighbouring texels got mixed */
     u32 ash=F(w,78,2); if((op12==0x984 || op12==0x988) && ash){
