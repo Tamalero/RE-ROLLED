@@ -830,8 +830,12 @@ static void lower1i(Lw* L, const W128* w, u32 i, u32 n){
        we added UR0, which those shaders never set, to every shared-memory read. The ambient-occlusion blurs (633x356,
        LDS.64 [R.X8+-0x20..0x20]) then smeared one value per workgroup, and the bottom third of the AO stayed unwritten:
        a dark band below row 729 of every 1080p frame (the tester's "rectangles"/"bars"). SWR_SM86_LDS_UR_OLD=1 = old */
-    { static int lo=-1; if(lo<0) lo= getenv("SWR_SM86_LDS_UR_OLD")!=NULL;
-      if(!lo && op12==0x984 && !F(w,91,1)) ua=63; }
+    /* SWR_SM86_LDS_UR_OLD=1: old lowering everywhere; =<hash>[,<hash>...]: only in those shaders (g_shash, hex) */
+    { static int lo=-1; static u32 lh[32]; static int nlh;
+      if(lo<0){ const char* e=getenv("SWR_SM86_LDS_UR_OLD"); lo= e && !strcmp(e,"1");
+        if(e && !lo) while(*e && nlh<32){ char* t; u32 v=(u32)strtoul(e,&t,16); if(t==e) break; lh[nlh++]=v; e=t; if(*e==',') e++; } }
+      int old=lo; for(int k=0;k<nlh && !old;k++) old= lh[k]==g_shash;
+      if(!old && op12==0x984 && !F(w,91,1)) ua=63; }
     /* shared addresses can count vectors instead of bytes (.X4 .X8 .X16, bits 78-79): MKW's cube reduction does
        STS.128 [R.X16] and the channels of neighbouring texels got mixed */
     u32 ash=F(w,78,2); if((op12==0x984 || op12==0x988) && ash){
