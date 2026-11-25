@@ -8,7 +8,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <set>
 #include <string>
+#include <vector>
 #include <array>
 #include <memory>
 #include <mutex>
@@ -664,6 +666,20 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
             std::fprintf(stderr, " -> ");
             for (u32 b = 0; b < bpp; ++b) std::fprintf(stderr, "%02x", swr_pick_after[k][b]);
             std::fprintf(stderr, "\n");
+            {   // (starfox) SWR_EVK_PICK_DUMP=1: the picked draw's textures >= 512 px, raw guest bytes from 2 MB before the descriptor
+                // address to 8 MB after it (pickdump_<addr>_<base>.bin, once per address): which romfs file really sits there
+                // (match it against the decoded romfs files) - the intermittent rainbow textures, whose pool layout changes per run
+                static const bool pd = std::getenv("SWR_EVK_PICK_DUMP") != nullptr;
+                static std::set<u64> done;
+                if (pd) for (const auto& t : ::swr_last_gfx_images) {
+                    if (t[1] < 512 || t[2] < 512 || !done.insert(t[0]).second) continue;
+                    const u64 base = t[0] - 0x200000, size = 0xa00000;
+                    std::vector<u8> buf(size);
+                    gpu_memory->ReadBlockUnsafe(base, buf.data(), size);
+                    char fn[96]; std::snprintf(fn, sizeof fn, "pickdump_%llx_%llx.bin", (unsigned long long)t[0], (unsigned long long)base);
+                    if (std::FILE* f = std::fopen(fn, "wb")) { std::fwrite(buf.data(), 1, size, f); std::fclose(f); }
+                }
+            }
         }
         if (hot_n) {   // the hot draw's inputs: the first vertices of stream 0 (raw words) and the first indices
             const auto& vs = r.vertex_streams[0];

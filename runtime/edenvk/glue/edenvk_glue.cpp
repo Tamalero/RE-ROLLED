@@ -901,9 +901,13 @@ void edenvk_present(u64 addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 
             {   // (starfox, debug) SWR_EVK_INVAL=<hex gva>:<hex size>: at every present, mark Eden's texture cache over that
                 // range CPU-modified, so every texture there is re-read from guest memory before its next use. Stale cache
                 // (missed CPU writes into Star Fox's 3 GB streaming pool 481c00000) vs memory rewritten under a live frame
-                static u64 ia = 0, is = 0; static bool ip = false;
-                if (!ip) { ip = true; if (const char* e = getenv("SWR_EVK_INVAL")) { unsigned long long a = 0, s = 0; if (std::sscanf(e, "%llx:%llx", &a, &s) == 2) { ia = a; is = s; } } }
-                if (is) if (const auto c = g->gmmu->GpuToCpuAddress(ia)) g->gpu->Renderer().ReadRasterizer()->InvalidateRegion(*c, is, VideoCommon::CacheType::TextureCache);
+                // Optional third field (decimal present): only once, at that present (bad-run test: does a stale texture heal?)
+                static u64 ia = 0, is = 0; static int ipn = -1; static bool ip = false;
+                if (!ip) { ip = true; if (const char* e = getenv("SWR_EVK_INVAL")) { unsigned long long a = 0, s = 0; int q = -1;
+                    if (std::sscanf(e, "%llx:%llx:%d", &a, &s, &q) >= 2) { ia = a; is = s; ipn = q; } } }
+                if (is && (ipn < 0 || ipn == n + 1)) if (const auto c = g->gmmu->GpuToCpuAddress(ia)) {
+                    g->gpu->Renderer().ReadRasterizer()->InvalidateRegion(*c, is, VideoCommon::CacheType::TextureCache);
+                    if (ipn >= 0) logf_(0, "edenvk: SWR_EVK_INVAL: texture cache over %llx+%llx invalidated at present %d\n", (unsigned long long)ia, (unsigned long long)is, ipn); }
             }
             if (!wl.empty() && n % 30 == 0) {
                 static std::vector<u8> pg(65536);
@@ -998,7 +1002,19 @@ void edenvk_present(u64 addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 
             const auto lay = getenv("SWR_EVK_SHOT_FULL") ? Layout::DefaultFrameLayout(w, h) : g->window->GetFramebufferLayout();
             px.assign(static_cast<size_t>(lay.width) * lay.height * 4, 0);
             const u32 sw = lay.width, sh = lay.height;
-            g->gpu->Renderer().RequestScreenshot(px.data(), [sw, sh](bool) {
+            g->gpu->Renderer().RequestScreenshot(px.data(), [sw, sh, n](bool) {
+                // (starfox) SWR_EVK_SHOT_MAG=1: log the shot's count of magenta garbage pixels (B > G+60, R > G+40, rows 11-89%:
+                // the intermittent rainbow textures); =2: log only, no file (long batches on a small disk)
+                static const int mag = [] { const char* e = getenv("SWR_EVK_SHOT_MAG"); return e ? atoi(e) : 0; }();
+                if (mag) {
+                    u32 cnt = 0;
+                    for (u32 y = sh * 11 / 100; y < sh * 89 / 100; ++y) for (u32 x = 0; x < sw; ++x) {
+                        const u8* p = &px[(static_cast<size_t>(y) * sw + x) * 4];   // BGRA
+                        cnt += p[0] > p[1] + 60 && p[2] > p[1] + 40;
+                    }
+                    logf_(0, "edenvk: shot %d magenta %u (%ux%u)\n", n, cnt, sw, sh);
+                    if (mag >= 2) return;
+                }
                 if (FILE* fo = fopen(name, "wb")) {
                     fprintf(fo, "P6\n%u %u\n255\n", sw, sh);
                     for (size_t i = 0; i < static_cast<size_t>(sw) * sh; ++i) { const u8 rgb[3]{px[i * 4 + 2], px[i * 4 + 1], px[i * 4]}; fwrite(rgb, 1, 3, fo); }   // BGRA
