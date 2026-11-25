@@ -14,7 +14,7 @@ The name is a nod to a certain piece of advice about rolling. Its sister project
 > **No game files are included or downloaded.** You need your own dump of a copy of Star Fox that you own. This
 > project is not affiliated with or endorsed by Nintendo. *Star Fox* is a trademark of Nintendo.
 
-## Status (2026-11-24, release rerolled-v0.1.0)
+## Status (2026-11-25; last release rerolled-v0.1.0)
 
 Work in progress, tested on Linux only. Branch `starfox` holds everything; `main` follows upstream SwitchRecomp.
 
@@ -29,6 +29,8 @@ Work in progress, tested on Linux only. Branch `starfox` holds everything; `main
   rate), each display event has its own slot, and the present crop is honoured.
 - The volumetric fog and atmosphere render on NVIDIA as on AMD: the orange haze in the cockpit scenes, softly lit dust
   motes, no dark light-grid patches on skin.
+- Ambient occlusion covers the whole frame. Shared-memory loads used to add a uniform register the instruction doesn't use,
+  which broke the AO blur passes and left a translucent dark band over the bottom third of the picture in dialogue shots.
 - Controls and settings persist; save data is written.
 - A launcher (PySide6) for mode, window size (1:1 or fullscreen), language, upscaler, DLSS model and quality, internal
   resolution, FPS limit and shadows. It keeps a log per run and swaps in a staged build on Play.
@@ -39,9 +41,12 @@ Work in progress, tested on Linux only. Branch `starfox` holds everything; `main
   DLSS drags its history across their edges. The motion vectors are now scaled down where those layers dominate (a mask
   built from the HDR scene before and after them). What remains is mostly the first second after a camera cut: DLSS is not
   yet reset on cuts.
-- Faint rectangles reported for a moment at the start of some dialogue shots; not reproduced yet.
+- **Intermittent garbage textures and geometry** (under investigation). In about one run in three on an RTX 4090, some
+  cockpit materials show multicoloured 4x4-block garbage for the rest of the run, and character fur or meshes sometimes burst
+  into stretched triangles for a scene. The texture addresses are the same as in clean runs, and reloading the texture
+  cache doesn't clear it. Whether AMD GPUs are affected is being tested.
 - A trail of black rounded squares (a particle effect) in one cinematic shot.
-- Banding in dark docked skies (8-bit store without dither); intermittent rainbow-coloured texels in some cockpit shots.
+- Banding in dark docked skies (8-bit store without dither).
 - Blinking dashes on the title screen with the game's own upscale pass on NVIDIA only (AMD is clean; FSR is the
   default on NVIDIA there).
 - The 30 FPS cinematic pacing currently depends on a small patch to the generated code, which is not in this repository
@@ -49,8 +54,8 @@ Work in progress, tested on Linux only. Branch `starfox` holds everything; `main
   engine's frame-timing records) is planned.
 - Gameplay beyond the opening is barely tested. The Joy-Con 2 mouse mode (MOUSE TARGETING) is not emulated.
 
-**Next:** reset DLSS on camera cuts; the dialogue rectangles and the particle squares; a shader preload with a progress
-bar in the launcher; dithered output; DLSS in handheld mode.
+**Next:** the intermittent garbage textures and geometry; reset DLSS on camera cuts; the particle squares; a shader preload
+with a progress bar in the launcher; dithered output; DLSS in handheld mode.
 
 ## What changed compared with SwitchRecomp
 
