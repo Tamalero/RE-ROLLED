@@ -600,10 +600,12 @@ void edenvk_compute(u32 ch, const u32* qmd2, u64 code_base) {
                 logf_(0, "edenvk: c0dump %llx #%d c%u at %llx size %x\n", (unsigned long long)prog, said[prog], b,
                       (unsigned long long)ld.const_buffer_config[b].Address(), (unsigned)ld.const_buffer_config[b].size.Value());
             }
-            if (ld.const_buffer_enable_mask.Value() & 1) {
-                const u32 sz = std::min<u32>(0x800, ld.const_buffer_config[0].size.Value());
+            // SWR_EVK_C0_DUMP_BANK=<n>: dump that constant buffer instead of c0
+            static const u32 bank = [] { const char* e = getenv("SWR_EVK_C0_DUMP_BANK"); return e ? static_cast<u32>(atoi(e)) & 7u : 0u; }();
+            if ((ld.const_buffer_enable_mask.Value() >> bank) & 1) {
+                const u32 sz = std::min<u32>(0x800, ld.const_buffer_config[bank].size.Value());
                 std::vector<u32> w(sz / 4);
-                g->gmmu->ReadBlock(ld.const_buffer_config[0].Address(), w.data(), sz);
+                g->gmmu->ReadBlock(ld.const_buffer_config[bank].Address(), w.data(), sz);
                 for (u32 i = 0; i < w.size(); i += 8) {
                     bool nz = false; for (u32 j = i; j < i + 8 && j < w.size(); ++j) nz |= w[j] != 0;
                     if (!nz) continue;

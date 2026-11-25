@@ -26,6 +26,10 @@ void main() {
     const vec3 b = texelFetch(s1, p, 0).rgb;
     const float added = dot(abs(b - a), lw);
     const float share = added / max(dot(b, lw), 1e-4);
-    const float m = clamp((share - pc.k.x) / max(pc.k.y - pc.k.x, 1e-4), 0.0, 1.0) * pc.k.z;
+    float m = clamp((share - pc.k.x) / max(pc.k.y - pc.k.x, 1e-4), 0.0, 1.0) * pc.k.z;
+    // NaN/inf in either snapshot (the game's own HDR can carry them) must not reach DLSS: no mask there.
+    if (isnan(m) || isinf(m)) {
+        m = 0.0;
+    }
     imageStore(mask, p, vec4(m));
 }

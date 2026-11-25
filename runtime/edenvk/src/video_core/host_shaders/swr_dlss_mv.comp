@@ -17,6 +17,11 @@ void main() {
         return;
     }
     const vec2 v = texelFetch(mv, p, 0).xy;
-    const float m = texelFetch(mask, p, 0).r;
-    imageStore(out_mv, p, vec4(v * (1.0 - m), 0.0, 0.0));
+    const float m = clamp(texelFetch(mask, p, 0).r, 0.0, 1.0);
+    vec2 o = v * (1.0 - m);
+    // A non-finite motion vector makes DLSS smear garbage over the whole frame (bands, rainbow colours): zero it.
+    if (any(isnan(o)) || any(isinf(o))) {
+        o = vec2(0.0);
+    }
+    imageStore(out_mv, p, vec4(o, 0.0, 0.0));
 }
