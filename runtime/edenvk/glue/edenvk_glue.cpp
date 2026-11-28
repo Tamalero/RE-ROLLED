@@ -1004,7 +1004,7 @@ void edenvk_present(u64 addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 
             const u32 sw = lay.width, sh = lay.height;
             g->gpu->Renderer().RequestScreenshot(px.data(), [sw, sh, n](bool) {
                 // (starfox) SWR_EVK_SHOT_MAG=1: log the shot's count of magenta garbage pixels (B > G+60, R > G+40, rows 11-89%:
-                // the intermittent rainbow textures); =2: log only, no file (long batches on a small disk)
+                // the intermittent rainbow textures); =2: log only, the file only when the count is over 1500 (long batches on a small disk)
                 static const int mag = [] { const char* e = getenv("SWR_EVK_SHOT_MAG"); return e ? atoi(e) : 0; }();
                 if (mag) {
                     u32 cnt = 0;
@@ -1013,7 +1013,7 @@ void edenvk_present(u64 addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 
                         cnt += p[0] > p[1] + 60 && p[2] > p[1] + 40;
                     }
                     logf_(0, "edenvk: shot %d magenta %u (%ux%u)\n", n, cnt, sw, sh);
-                    if (mag >= 2) return;
+                    if (mag >= 2 && cnt <= 1500) return;
                 }
                 if (FILE* fo = fopen(name, "wb")) {
                     fprintf(fo, "P6\n%u %u\n255\n", sw, sh);
