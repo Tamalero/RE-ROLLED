@@ -237,11 +237,19 @@ static u32 svc_arbitrate_unlock(u64 addr){
   pm_lock(&g_klock); unlock_nl(addr); pm_unlock(&g_klock); return 0; }
 
 static u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout){
+  /* (starfox) the has-waiter flag goes into the condvar word BEFORE the mutex is released. The guest's Signal/Broadcast
+     (sdk 0x171590/0x1715b0: `ldr w8,[cv]; cbz w8, ret`) skip SignalProcessWideKey when the word is 0, and the guest takes
+     mutexes without a syscall, so g_klock doesn't cover it: with the old order a thread could take the mutex in the gap
+     (unlock done, flag not yet set; our host thread can be descheduled there, far likelier on a busy VM), signal, see 0 and
+     skip, and this waiter slept forever. Star Fox's audio engine deadlocked that way on a busy VM (game watchdog "vgame_sim
+     appears dead" after 60 s). SWR_CV_FLAG_LATE=1 = the old order */
+  static int late=-1; if(late<0) late= getenv("SWR_CV_FLAG_LATE")!=NULL;
   pm_lock(&g_klock);
-  unlock_nl(maddr);
-  if(timeout==0){ pm_unlock(&g_klock); return R_TIMEOUT; }
+  if(timeout==0){ unlock_nl(maddr); pm_unlock(&g_klock); return R_TIMEOUT; }
+  if(late) unlock_nl(maddr);
   t->wait_kind=3; t->wait_key=key; t->wait_addr=maddr; t->wait_tag=tag; t->woken=0; wl_add(t);
   __atomic_store_n(U32(key),1,__ATOMIC_SEQ_CST);
+  if(!late) unlock_nl(maddr);
   int ok=sleep_nl(t,timeout);
   u32 r;
   if(!ok){ if(wl_has(t)){ wl_del(t); } t->wait_kind=0; r=R_TIMEOUT;
@@ -1100,6 +1108,7 @@ void kernel_dump_threads(void){
     int k=t->wait_kind; if(k<0||k>4) k=0;
     LOG("thread %llu '%s' prio %d core %d: %s", (unsigned long long)t->id, t->name, t->prio, t->core, kinds[k]);
     if(k==1) LOG(" [%s%s]", t->wait_name? t->wait_name : "?", t->wait_timeout<0? "" : " with timeout");
+    if(k==3) LOG(" [cv %llx flag %x]", (unsigned long long)t->wait_key, gr32(t->wait_key));   /* (starfox) the condvar word itself; addr/value below = its mutex */
     if(k>=2){ u32 wv=gr32(t->wait_addr); LOG(" [addr %llx value %x]", (unsigned long long)t->wait_addr, wv);
       if(k==2){ KObj* ow=h_get(wv&~0x40000000u); if(ow && ow->type==KO_THREAD) LOG(" owner thread %llu", (unsigned long long)((KThread*)ow)->id); } }
     LOG("  lr=%llx pc=%llx sp=%llx\n",(unsigned long long)t->cpu.x[30],(unsigned long long)t->cpu.pc,(unsigned long long)t->cpu.x[31]);
