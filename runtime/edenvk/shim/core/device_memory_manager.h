@@ -3,6 +3,7 @@
 // address and the "physical" address is that too: every lookup is g_mem + address. GPU virtual addresses are
 // translated by Tegra::MemoryManager, which the glue fills from our nvhost-as-gpu mappings.
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <cstdio>
@@ -24,6 +25,7 @@ struct Asid { size_t id; };
 void SwrDeviceWritten(DAddr address, size_t size);   // the GPU side wrote guest memory (not a CPU write)
 } // namespace Core
 void edenvk_dirty_cached(u64 addr, u64 size, int delta);   // pages Eden keeps (CPU write tracking)
+extern "C" int swr_mem_readable(u64 addr, u64 size);     // runtime mem.c: the whole range is mapped guest memory
 namespace Core {
 
 template <typename Traits>
@@ -52,7 +54,21 @@ public:
     template <typename T> T Read(DAddr a) const { T v{}; if (const T* p = GetPointer<T>(a)) std::memcpy(&v, p, sizeof(T)); return v; }
     u8* GetSpan(const DAddr a, std::size_t) { return GetPointer<u8>(a); }
     const u8* GetSpan(const DAddr a, std::size_t) const { return GetPointer<u8>(a); }
-    void ReadBlock(DAddr a, void* d, size_t n) { if (auto* p = GetPointer<u8>(a)) std::memcpy(d, p, n); else std::memset(d, 0, n); }
+    // (starfox) unmapped guest pages read as zeros, as on Eden's own platforms: the buffer cache can copy a uniform buffer
+    // past the end of a mapping (VM crash at 43 s, game address 5e4c00000 = a never-mapped hole). SWR_EVK_READ_UNCHECKED=1 = old
+    void ReadBlock(DAddr a, void* d, size_t n) {
+        auto* p = GetPointer<u8>(a);
+        if (!p) { std::memset(d, 0, n); return; }
+        static const bool unchecked = std::getenv("SWR_EVK_READ_UNCHECKED") != nullptr;
+        if (unchecked || swr_mem_readable(a, n)) { std::memcpy(d, p, n); return; }
+        static int said; if (said < 20) { ++said; std::fprintf(stderr, "edenvk: read of %llx+%llx crosses unmapped guest memory: those pages read as 0\n", (unsigned long long)a, (unsigned long long)n); }
+        u8* out = static_cast<u8*>(d);
+        for (size_t o = 0; o < n;) {
+            const size_t chunk = std::min<size_t>(n - o, 0x1000 - ((a + o) & 0xFFF));
+            if (swr_mem_readable(a + o, chunk)) std::memcpy(out + o, p + o, chunk); else std::memset(out + o, 0, chunk);
+            o += chunk;
+        }
+    }
     void ReadBlockUnsafe(DAddr a, void* d, size_t n) { ReadBlock(a, d, n); }
     void WriteBlock(DAddr a, const void* s, size_t n) { if (SwrWbSkip(a, n)) return; if (auto* p = GetPointer<u8>(a)) { std::memcpy(p, s, n); SwrDeviceWritten(a, n); } }
     void WriteBlockUnsafe(DAddr a, const void* s, size_t n) { if (SwrWbSkip(a, n)) return; if (auto* p = GetPointer<u8>(a)) std::memcpy(p, s, n); }

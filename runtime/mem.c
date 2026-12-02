@@ -66,14 +66,38 @@ int mem_map(u64 a, u64 s, u32 state, u32 perm){
   MemBlock b={a,s,state,perm,0,0,0}; ins_at(i,b); merge();
   pm_unlock(&g_memlock); return 0; }
 
+/* (starfox) the last 512 unmaps, for the crash report: VM runs died ~40 s in when Eden's buffer cache copied a uniform
+   buffer from game memory that was no longer mapped (game address 5e4c00000) */
+typedef struct { u64 a, s, ns; } UnmapRec;
+static UnmapRec g_unmaps[512]; static u32 g_nunmaps;
+void mem_unmap_history(u64 ga, u64 window){
+  u32 n= g_nunmaps<512? g_nunmaps : 512; int shown=0; u64 now=plat_ns();
+  for(u32 k=0;k<n;k++){ const UnmapRec* r=&g_unmaps[(g_nunmaps-1-k)&511];
+    if(r->a+r->s+window<ga || r->a>ga+window) continue;
+    LOG("  unmapped %llx-%llx (%llu KB) %.3f s before the crash%s\n",(unsigned long long)r->a,(unsigned long long)(r->a+r->s),
+        (unsigned long long)(r->s>>10),(now-r->ns)/1e9, (ga>=r->a && ga<r->a+r->s)? "  <-- contains the address" : "");
+    if(++shown>=12) break; }
+  if(!shown) LOG("  no unmap within %llu MB of it among the last %u\n",(unsigned long long)(window>>20),n); }
+
 int mem_unmap(u64 a, u64 s){
   a&=~0xFFFull; s=(s+0xFFF)&~0xFFFull;
+  { UnmapRec* r=&g_unmaps[g_nunmaps++&511]; r->a=a; r->s=s; r->ns=plat_ns(); }
   pm_lock(&g_memlock);
   split_at(a); split_at(a+s);
   for(int i=0;i<nblk;){ MemBlock* b=&blk[i]; if(b->addr>=a && b->addr+b->size<=a+s) del_at(i); else i++; }
   plat_vm_decommit(GP(a),s);
   { extern void (*g_ww_touch)(u64); if(g_ww_touch && s){ for(u64 o=0;o<s;o+=0x10000) g_ww_touch(a+o); g_ww_touch(a+s-1); } }   /* fresh pages read as zero */
   pm_unlock(&g_memlock); return 0; }
+
+/* (starfox) 1 when every byte of [a, a+n) is in a mapped block (backed by host memory), 0 otherwise. For the renderer's
+   guest-memory reads (shim ReadBlock): Eden's buffer cache can copy a uniform buffer past the end of a mapping, which reads
+   zeros on Eden's own platforms but faulted here (VM runs died at 43 s on game address 5e4c00000, a never-mapped 2 MB hole) */
+int swr_mem_readable(u64 a, u64 n){
+  u64 e=a+n; if(e<a) return 0;
+  while(a<e){ MemBlock b; mem_query(a,&b);
+    if(b.state==MS_FREE || b.state==MS_INACCESSIBLE || !b.size) return 0;
+    a=b.addr+b.size; }
+  return 1; }
 
 int mem_set_state(u64 a, u64 s, u32 state, u32 perm){
   a&=~0xFFFull; s=(s+0xFFF)&~0xFFFull;

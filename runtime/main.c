@@ -191,6 +191,11 @@ void crash_report(void* host_pc, void* fault, int sig){
     u64 best=0, ga2=0; for(u32 i=0;i<g_mod->nentries;i++){ u64 f=(u64)(size_t)g_mod->entry_fn[i]; if(f<=(u64)(size_t)host_pc && f>best){ best=f; ga2=g_mod->entry_addr[i]; } }
     if(best && (u64)(size_t)host_pc-best<0x100000) logf_(0,"  inside the recompiled code of game function %llx (+%llx on the host)\n",(unsigned long long)ga2,(unsigned long long)((u64)(size_t)host_pc-best)); }
   if(t){ logf_(0,"  thread %llu (%s)\n",(unsigned long long)t->id,t->name); kernel_dump_regs(&t->cpu); }
+  /* (starfox) what the faulting game address is now, and what was unmapped around it lately */
+  if(ga>=AS_BASE && ga<AS_SIZE){
+    extern void mem_unmap_history(u64,u64); MemBlock b; mem_query(ga,&b);
+    logf_(0,"  game memory there: block %llx-%llx state %x perm %x\n",(unsigned long long)b.addr,(unsigned long long)(b.addr+b.size),(unsigned)b.state,(unsigned)b.perm);
+    mem_unmap_history(ga,64ull<<20); }
   save_hints();
   fatal("The game crashed (invalid memory access). See the .log.");
 }
