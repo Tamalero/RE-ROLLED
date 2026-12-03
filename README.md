@@ -14,7 +14,7 @@ The name is a nod to a certain piece of advice about rolling. Its sister project
 > **No game files are included or downloaded.** You need your own dump of a copy of Star Fox that you own. This
 > project is not affiliated with or endorsed by Nintendo. *Star Fox* is a trademark of Nintendo.
 
-## Status (2026-11-25; last release rerolled-v0.1.0)
+## Status (2026-12-02; last release rerolled-v0.1.0)
 
 Work in progress, tested on Linux only. Branch `starfox` holds everything; `main` follows upstream SwitchRecomp.
 
@@ -31,6 +31,10 @@ Work in progress, tested on Linux only. Branch `starfox` holds everything; `main
   motes, no dark light-grid patches on skin.
 - Ambient occlusion covers the whole frame. Shared-memory loads used to add a uniform register the instruction doesn't use,
   which broke the AO blur passes and left a translucent dark band over the bottom third of the picture in dialogue shots.
+- Long runs stay up. A condition-variable wait set its has-waiter flag only after releasing the mutex, so a wakeup could
+  be lost; the game's audio engine then deadlocked and its watchdog stopped the game after a minute (seen on a busy VM).
+  Fixed: 18 runs of 15 minutes without a hang. Guest memory the renderer reads past the end of a mapping now reads as
+  zeros instead of crashing the process.
 - Controls and settings persist; save data is written.
 - A launcher (PySide6) for mode, window size (1:1 or fullscreen), language, upscaler, DLSS model and quality, internal
   resolution, FPS limit and shadows. It keeps a log per run and swaps in a staged build on Play.
@@ -44,7 +48,8 @@ Work in progress, tested on Linux only. Branch `starfox` holds everything; `main
 - **Intermittent garbage textures and geometry** (under investigation). In about one run in three on an RTX 4090, some
   cockpit materials show multicoloured 4x4-block garbage for the rest of the run, and character fur or meshes sometimes burst
   into stretched triangles for a scene. The texture addresses are the same as in clean runs, and reloading the texture
-  cache doesn't clear it. Whether AMD GPUs are affected is being tested.
+  cache doesn't clear it. Not seen on AMD (Radeon PRO V620, RADV) in over 40 runs, so it is specific to the NVIDIA driver
+  or to that machine's timing.
 - A trail of black rounded squares (a particle effect) in one cinematic shot.
 - Banding in dark docked skies (8-bit store without dither).
 - Blinking dashes on the title screen with the game's own upscale pass on NVIDIA only (AMD is clean; FSR is the
